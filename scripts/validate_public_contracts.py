@@ -20,7 +20,7 @@ from typing import Any
 from unittest.mock import patch
 
 import anyio
-from click import UsageError
+from click import UsageError, unstyle
 from typer.testing import CliRunner
 
 import pocmap.utils.http as http_mod
@@ -300,7 +300,7 @@ def _validate_cli_command(path: Path, command: str) -> str | None:
     raw_output = result.stderr or result.stdout
     usage_output = (
         result.exit_code == 2
-        and raw_output.lstrip().startswith("Usage:")
+        and unstyle(raw_output).lstrip().startswith("Usage:")
     )
     if result.exit_code not in accepted or usage_error or usage_output:
         raw_lines = raw_output.strip().splitlines()
