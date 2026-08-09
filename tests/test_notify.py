@@ -49,7 +49,7 @@ from pocmap.models import (
     RecentExploitResult,
     Severity,
 )
-from pocmap.services.recent_service import RecentService
+from pocmap.services.recent_service import RecentFindResult, RecentService
 from pocmap.utils.exit_codes import ExitCode
 from pocmap.utils.http import HTTPClient
 
@@ -126,7 +126,14 @@ def temp_snapshot_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _patch_recent(monkeypatch: pytest.MonkeyPatch, results: list[RecentExploitResult]) -> None:
-    monkeypatch.setattr(RecentService, "find_recent_cves", lambda self, **kw: list(results))
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: RecentFindResult(
+            results=list(results),
+            filter_stats={"poc_check": {"unknown": 0}, "complete": True},
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------

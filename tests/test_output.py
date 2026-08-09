@@ -26,11 +26,11 @@ from typer.testing import CliRunner
 from pocmap.cli import app
 from pocmap.models import CVEInfo, CVEState, CVSSScore, CVSSVersion, Severity
 from pocmap.services.cve_service import CVEService
-from pocmap.services.exploit_service import ExploitService
-from pocmap.services.lab_service import LabService
+from pocmap.services.exploit_service import ExploitFindResult, ExploitService
+from pocmap.services.lab_service import LabFindResult, LabService
 from pocmap.utils.exit_codes import ExitCode
 from pocmap.utils.formatters import format_cve_table
-from pocmap.utils.http import NotFoundError
+from pocmap.utils.http import FetchStatus, NotFoundError, SourceStatus
 from pocmap.utils.output import OutputFormat, render
 
 runner = CliRunner()
@@ -64,10 +64,29 @@ def _normalize(text: str) -> str:
 def stub_exploits_and_labs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Neutralize the exploit/lab network calls used by ``lookup``."""
     monkeypatch.setattr(
-        ExploitService, "find_github_pocs", lambda self, cve, limit=None: []
+        ExploitService,
+        "find_github_pocs_with_status",
+        lambda self, cve, limit=None: ExploitFindResult(
+            exploits=[],
+            sources=[SourceStatus(name="github", status=FetchStatus.EMPTY)],
+        ),
     )
-    monkeypatch.setattr(ExploitService, "find_db_exploits", lambda self, cve: [])
-    monkeypatch.setattr(LabService, "find_labs", lambda self, cve: [])
+    monkeypatch.setattr(
+        ExploitService,
+        "find_db_exploits_with_status",
+        lambda self, cve: ExploitFindResult(
+            exploits=[],
+            sources=[SourceStatus(name="exploitdb", status=FetchStatus.EMPTY)],
+        ),
+    )
+    monkeypatch.setattr(
+        LabService,
+        "find_labs_with_status",
+        lambda self, cve: LabFindResult(
+            labs=[],
+            sources=[SourceStatus(name="vulhub", status=FetchStatus.EMPTY)],
+        ),
+    )
 
 
 @pytest.fixture
@@ -106,6 +125,15 @@ def test_render_table_prints_renderable() -> None:
     out = console.file.getvalue()
     assert "CVE-2021-44228" in out
     assert "CRITICAL" in out
+
+
+def test_cve_table_renders_unknown_kev_without_false_negative() -> None:
+    console = Console(file=io.StringIO(), width=200)
+
+    console.print(format_cve_table(FIXTURE.model_copy(update={"kev_status": None})))
+
+    out = console.file.getvalue()
+    assert "Unknown" in out
 
 
 def test_render_table_none_prints_nothing() -> None:

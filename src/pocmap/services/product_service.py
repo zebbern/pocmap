@@ -51,6 +51,8 @@ _RE_RANGE_OP = re.compile(
 _RE_VERSION_PARTS = re.compile(
     r"^(?P<major>\d+|[x*])(?:\.(?P<minor>\d+|[x*]))?(?:\.(?P<patch>\d+|[x*]))?$"
 )
+_RE_CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+_NOT_FOUND = object()
 
 # Build reverse lookup: alias -> (canonical_vendor, canonical_product)
 # This is computed once at module import time.
@@ -241,19 +243,8 @@ class ProductDiscoveryService:
     def _resolve_cpe_pairs(
         self, keyword: str, vendor_hint: str | None
     ) -> list[tuple[str, str]]:
-        """Resolve *keyword* to CPE pairs, degrading to ``[]`` on soft failure.
-
-        ``OfflineError`` and ``RateLimitError`` propagate: they mean "could not
-        look up", not "no such product", and swallowing them here would silently
-        drop the caller into the noisier keyword path.
-        """
-        try:
-            return self._cpe_client.resolve(keyword, vendor_hint=vendor_hint)
-        except (OfflineError, RateLimitError):
-            raise
-        except HTTPError as exc:
-            logger.warning("CPE resolution failed for %r: %s", keyword, exc)
-            return []
+        """Resolve *keyword* to CPE pairs without masking upstream failures."""
+        return self._cpe_client.resolve(keyword, vendor_hint=vendor_hint)
 
     def normalize_product(self, product: str) -> tuple[str | None, str | None]:
         """Normalize a product name to *(vendor, canonical_product)*.
@@ -442,14 +433,17 @@ class ProductDiscoveryService:
 
         Raises:
             OfflineError: Offline mode with no cached response.
-            RateLimitError: Throttled before any result was collected.
+            RateLimitError: NVD throttled the request.
+            HTTPError: NVD failed or returned a malformed response.
         """
         headers = {**(settings.nvd_headers or {})}
         if settings.nvd_api_key:
             headers["apiKey"] = settings.nvd_api_key
 
-        # HIGH-4: NVD limit is 20 for unauthenticated, 100 with API key.
-        results_per_page = 100 if settings.nvd_api_key else 20
+        # NVD CVE API v2 permits up to 2,000 rows per page regardless of API
+        # key; keys change rate limits, not page size. Bound the page to the
+        # caller's requested candidate count to avoid needless over-fetching.
+        results_per_page = max(1, min(2_000, limit))
 
         all_cves: list[CVEInfo] = []
         start_index = 0
@@ -462,43 +456,23 @@ class ProductDiscoveryService:
                 "startIndex": start_index,
             }
 
-            try:
-                data = self._client.get_json(
-                    NVD_API_BASE,
-                    headers=headers,
-                    params=page_params,
+            data = self._client.get_json(
+                NVD_API_BASE,
+                headers=headers,
+                params=page_params,
+                default=_NOT_FOUND,
+                raise_on_invalid_json=True,
+            )
+            if data is _NOT_FOUND:
+                raise HTTPError(
+                    f"NVD search returned HTTP 404 for {label}",
+                    status_code=404,
+                    url=NVD_API_BASE,
                 )
-            except OfflineError:
-                # Offline cache-miss must surface, not degrade to an empty result
-                # set (which would read as "no CVEs for this product").
-                raise
-            except RateLimitError as exc:
-                # A throttled upstream must surface as UPSTREAM_ERROR rather than
-                # masquerade as "no CVEs for this product". Only re-raise when
-                # nothing has been collected yet; otherwise degrade gracefully.
-                if not all_cves:
-                    raise
-                logger.warning(
-                    "NVD search throttled after partial fetch "
-                    "for %s (startIndex=%d): %s",
-                    label,
-                    start_index,
-                    exc,
-                )
-                break
-            except HTTPError as exc:
-                logger.warning(
-                    "NVD search failed for %s (startIndex=%d): %s",
-                    label,
-                    start_index,
-                    exc,
-                )
-                break
 
-            if not data or not data.get("vulnerabilities"):
+            total_results, cve_records = _validated_nvd_page(data, label=label)
+            if not cve_records:
                 break
-
-            total_results = int(data.get("totalResults", 0) or 0)
 
             # More matches than we can return: restart from the newest end.
             # Costs one extra request, and only on the first page of an
@@ -517,19 +491,20 @@ class ProductDiscoveryService:
                     start_index = total_results - limit
                     continue
 
-            for vuln in data["vulnerabilities"]:
-                cve_data = vuln.get("cve", {})
+            for cve_data in cve_records:
                 cve_info = self._parse_nvd_cve(cve_data)
-                if cve_info:
-                    all_cves.append(cve_info)
+                if cve_info is None:
+                    raise HTTPError(
+                        f"Invalid NVD response schema for {label}: malformed CVE record",
+                        url=NVD_API_BASE,
+                    )
+                all_cves.append(cve_info)
 
             # Pagination: check if we've fetched all results.
-            if start_index + len(data["vulnerabilities"]) >= total_results:
-                break
-            if len(data["vulnerabilities"]) < results_per_page:
+            if start_index + len(cve_records) >= total_results:
                 break
 
-            start_index += len(data["vulnerabilities"])
+            start_index += len(cve_records)
 
         return all_cves[:limit]
 
@@ -848,6 +823,54 @@ class ProductDiscoveryService:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _validated_nvd_page(
+    data: Any, *, label: str
+) -> tuple[int, list[dict[str, Any]]]:
+    """Validate the NVD page envelope and its required CVE identifiers."""
+    if not isinstance(data, dict):
+        raise HTTPError(f"Invalid NVD response schema for {label}: expected object")
+
+    total = data.get("totalResults")
+    vulnerabilities = data.get("vulnerabilities")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise HTTPError(
+            f"Invalid NVD response schema for {label}: invalid totalResults"
+        )
+    if not isinstance(vulnerabilities, list):
+        raise HTTPError(
+            f"Invalid NVD response schema for {label}: vulnerabilities is not a list"
+        )
+    if total == 0:
+        if vulnerabilities:
+            raise HTTPError(
+                f"Invalid NVD response schema for {label}: zero results contained rows"
+            )
+        return total, []
+    if not vulnerabilities or len(vulnerabilities) > total:
+        raise HTTPError(
+            f"Invalid NVD response schema for {label}: inconsistent result count"
+        )
+
+    validated: list[dict[str, Any]] = []
+    for row in vulnerabilities:
+        if not isinstance(row, dict):
+            raise HTTPError(
+                f"Invalid NVD response schema for {label}: malformed vulnerability"
+            )
+        cve = row.get("cve")
+        if not isinstance(cve, dict):
+            raise HTTPError(
+                f"Invalid NVD response schema for {label}: invalid CVE record"
+            )
+        cve_id = cve.get("id")
+        if not isinstance(cve_id, str) or not _RE_CVE_ID.fullmatch(cve_id):
+            raise HTTPError(
+                f"Invalid NVD response schema for {label}: invalid CVE record"
+            )
+        validated.append(cve)
+    return total, validated
 
 
 def _parse_version_part(part: str | None) -> int | str | None:

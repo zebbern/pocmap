@@ -12,11 +12,10 @@ tests lock in the contract and its error isolation:
     unlike our own code, is isolated rather than propagated.
   * A plugin returning a non-list, or non-``Exploit`` items, is skipped
     defensively without crashing.
-  * With no plugins installed, behavior is byte-for-byte what it was before
-    (regression guard).
+  * With no plugins installed, the four built-in sources remain available.
 
 Everything is fully offline: discovery is injected through the loader seam (or a
-faked ``importlib.metadata.entry_points``), and the built-in GitHub/DB sources
+    faked ``importlib.metadata.entry_points``), and the built-in sources
 are monkeypatched to return ``[]``, so no network is ever touched. No real entry
 point is relied upon.
 """
@@ -40,7 +39,7 @@ from pocmap.services.exploit_service import (
     _load_exploit_source_plugins,
     _plugin_label,
 )
-from pocmap.utils.http import FetchStatus
+from pocmap.utils.http import FetchStatus, SourceStatus
 
 CVE = "CVE-2021-44228"
 
@@ -122,8 +121,38 @@ def _make_service(
     """Build an ExploitService with injected plugins and offline built-ins."""
     monkeypatch.setattr(es_mod, "_load_exploit_source_plugins", lambda: list(plugins))
     svc = ExploitService()
-    monkeypatch.setattr(svc._github, "search_pocs", lambda cve_id, limit=None: list(github or []))
-    monkeypatch.setattr(svc._exploits, "search_all", lambda cve_id: list(db or []))
+    github_results = list(github or [])
+    monkeypatch.setattr(
+        svc,
+        "_find_github_with_detail",
+        lambda cve_id, limit=None: (
+            github_results[:limit] if limit is not None else github_results,
+            "",
+            SourceStatus(
+                name="github",
+                status=FetchStatus.OK if github_results else FetchStatus.EMPTY,
+                count=len(github_results),
+            ),
+        ),
+    )
+    db_results = list(db or [])
+    monkeypatch.setattr(
+        svc._exploits.metasploit,
+        "search",
+        lambda cve_id: [e for e in db_results if e.source is ExploitSource.METASPLOIT],
+    )
+    monkeypatch.setattr(
+        svc._exploits.exploitdb,
+        "search",
+        lambda cve_id: [e for e in db_results if e.source is ExploitSource.EXPLOITDB],
+    )
+    monkeypatch.setattr(
+        svc._exploits.nuclei,
+        "search",
+        lambda cve_id: next(
+            (e for e in db_results if e.source is ExploitSource.NUCLEI), None
+        ),
+    )
     return svc
 
 
@@ -152,7 +181,9 @@ def test_plugin_source_labeled_in_status(monkeypatch: pytest.MonkeyPatch) -> Non
     statuses = {s.name: s for s in result.sources}
     # Built-ins still reported...
     assert statuses["github"].status is FetchStatus.EMPTY
-    assert statuses["db"].status is FetchStatus.EMPTY
+    assert statuses["metasploit"].status is FetchStatus.EMPTY
+    assert statuses["exploitdb"].status is FetchStatus.EMPTY
+    assert statuses["nuclei"].status is FetchStatus.EMPTY
     # ...and the plugin is labeled + OK with the right count.
     assert statuses["acme-feed"].status is FetchStatus.OK
     assert statuses["acme-feed"].count == 2
@@ -168,7 +199,14 @@ def test_multiple_plugins_all_contribute(monkeypatch: pytest.MonkeyPatch) -> Non
 
     result = svc.find_exploits_with_status(CVE)
     names = {s.name for s in result.sources}
-    assert {"github", "db", "feed-a", "feed-b"} <= names
+    assert {
+        "github",
+        "metasploit",
+        "exploitdb",
+        "nuclei",
+        "feed-a",
+        "feed-b",
+    } <= names
     assert len(result.exploits) == 3
 
 
@@ -190,7 +228,7 @@ def test_plugin_operational_error_degrades_to_error(monkeypatch: pytest.MonkeyPa
     result = svc.find_exploits_with_status(CVE)
     statuses = {s.name: s.status for s in result.sources}
     assert statuses["flaky-feed"] is FetchStatus.ERROR
-    assert statuses["db"] is FetchStatus.OK
+    assert statuses["metasploit"] is FetchStatus.OK
     # The aggregate still returns the source that succeeded.
     assert [e.source for e in result.exploits] == [ExploitSource.METASPLOIT]
 
@@ -227,7 +265,7 @@ def test_plugin_programming_bug_is_isolated_not_propagated(
     result = svc.find_exploits_with_status(CVE)
     statuses = {s.name: s.status for s in result.sources}
     assert statuses["flaky-feed"] is FetchStatus.ERROR
-    assert statuses["db"] is FetchStatus.OK
+    assert statuses["nuclei"] is FetchStatus.OK
     assert [e.source for e in result.exploits] == [ExploitSource.NUCLEI]
 
     # find_exploits (the plain-list API) likewise degrades without crashing.
@@ -277,12 +315,17 @@ def test_coerce_exploits_unit() -> None:
 
 
 def test_no_plugins_behavior_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With zero plugins, only the two built-in sources are reported."""
+    """With zero plugins, every built-in source is reported independently."""
     svc = _make_service(monkeypatch, [])
     assert svc._plugins == []
 
     result = svc.find_exploits_with_status(CVE)
-    assert [s.name for s in result.sources] == ["github", "db"]
+    assert [s.name for s in result.sources] == [
+        "github",
+        "metasploit",
+        "exploitdb",
+        "nuclei",
+    ]
     assert svc.find_exploits(CVE) == []
 
 

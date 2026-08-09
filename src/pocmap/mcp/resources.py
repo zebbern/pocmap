@@ -12,7 +12,7 @@ from pocmap.mcp.server import _svc, mcp
 @mcp.resource(
     uri="cve://{cve_id}",
     name="cve_info",
-    description="Full CVE information including description, CVSS scores, EPSS, KEV status, CWEs, references, and affected vendor/product.",
+    description="Full CVE information including description, CVSS scores, EPSS, nullable KEV status with source health, CWEs, references, and affected vendor/product.",
     mime_type="text/plain",
 )
 def get_cve_resource(cve_id: str) -> str:
@@ -29,25 +29,31 @@ def get_cve_resource(cve_id: str) -> str:
 @mcp.resource(
     uri="exploits://{cve_id}",
     name="cve_exploits",
-    description="Complete list of available exploits and PoCs for a CVE from all sources (GitHub, Metasploit, ExploitDB, Nuclei).",
+    description="Exploit and PoC results for a CVE from GitHub, Metasploit, ExploitDB, and Nuclei, with explicit warnings when any source is degraded.",
     mime_type="text/plain",
 )
 def get_exploits_resource(cve_id: str) -> str:
     """Resource: Exploit list for a CVE. URI template: exploits://{cve_id}"""
     try:
-        exploits: list[dict[str, Any]] = []
-        exploits.extend(_svc.find_github_pocs(cve_id))
-        msf = _svc.find_metasploit_module(cve_id)
-        if msf:
-            exploits.append(msf)
-        edb = _svc.find_exploitdb_entry(cve_id)
-        if edb:
-            exploits.append(edb)
-        nuc = _svc.find_nuclei_template(cve_id)
-        if nuc:
-            exploits.append(nuc)
+        data = _svc.find_exploits_with_sources(cve_id)
+        exploits: list[dict[str, Any]] = data["exploits"]
+        sources: list[dict[str, Any]] = data["sources"]
+        degraded = [
+            source
+            for source in sources
+            if source.get("status") in {"error", "rate_limited"}
+        ]
 
         if not exploits:
+            if degraded:
+                failed = ", ".join(
+                    f"{source.get('source', '?')}={source.get('status', '?')}"
+                    for source in degraded
+                )
+                return (
+                    f"Exploit lookup incomplete for {cve_id.upper().strip()}: {failed}. "
+                    "No authoritative no-exploit conclusion is available."
+                )
             return f"No exploits found for {cve_id.upper().strip()}."
 
         lines = [f"Exploits for {cve_id.upper().strip()} ({len(exploits)} total):", ""]
@@ -59,6 +65,12 @@ def get_exploits_resource(cve_id: str) -> str:
             if e.get("stars"):
                 lines.append(f"   Stars: {e['stars']}")
             lines.append("")
+        if degraded:
+            lines.append("Degraded sources:")
+            for source in degraded:
+                lines.append(
+                    f"  - {source.get('source', '?')}: {source.get('status', '?')}"
+                )
         return "\n".join(lines)
     except Exception as e:
         return f"Error retrieving exploits resource ({type(e).__name__})"
@@ -67,7 +79,7 @@ def get_exploits_resource(cve_id: str) -> str:
 @mcp.resource(
     uri="report://{cve_id}",
     name="cve_report",
-    description="Generated vulnerability report for a CVE including CVE info, exploits, labs, and bug bounty reports (JSON format).",
+    description="Generated vulnerability report for a CVE including CVE info, exploits, labs, bug bounty reports, and per-source health (JSON format).",
     mime_type="application/json",
 )
 def get_report_resource(cve_id: str) -> str:

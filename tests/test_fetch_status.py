@@ -21,7 +21,10 @@ so no network or DNS call is ever made.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -79,6 +82,24 @@ def _fake_search(n: int) -> Callable[..., list[Exploit]]:
         return pocs[:limit] if limit else pocs
 
     return _search
+
+
+def _stub_database_sources(
+    monkeypatch: pytest.MonkeyPatch,
+    service: ExploitService,
+    *,
+    metasploit: list[Exploit] | None = None,
+    exploitdb: list[Exploit] | None = None,
+    nuclei: Exploit | None = None,
+) -> None:
+    """Keep database-source status tests offline and source-specific."""
+    monkeypatch.setattr(
+        service._exploits.metasploit, "search", lambda _cve: list(metasploit or [])
+    )
+    monkeypatch.setattr(
+        service._exploits.exploitdb, "search", lambda _cve: list(exploitdb or [])
+    )
+    monkeypatch.setattr(service._exploits.nuclei, "search", lambda _cve: nuclei)
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +188,45 @@ def test_get_normal_200_still_returned(monkeypatch, no_dns) -> None:
         resp = _FakeResponse(status_code=200)
         monkeypatch.setattr(client._session, "get", lambda url, **kw: resp)
         assert client.get("https://api.github.example/repo") is resp
+    finally:
+        client.close()
+
+
+def test_get_json_strict_mode_rejects_malformed_success(monkeypatch, no_dns) -> None:
+    """A malformed 2xx body is an upstream failure, not a missing record."""
+    client = HTTPClient()
+    try:
+        resp = _FakeResponse(status_code=200, text="not-json")
+
+        def _malformed() -> dict[str, object]:
+            raise ValueError("invalid JSON")
+
+        monkeypatch.setattr(resp, "json", _malformed)
+        monkeypatch.setattr(client._session, "get", lambda url, **kw: resp)
+
+        with pytest.raises(HTTPError, match="parse JSON"):
+            client.get_json(
+                "https://api.example.test/cve.json",
+                raise_on_invalid_json=True,
+            )
+    finally:
+        client.close()
+
+
+def test_get_text_rejects_non_2xx_instead_of_returning_error_body(
+    monkeypatch: pytest.MonkeyPatch,
+    no_dns: None,
+) -> None:
+    """A 503 HTML body is an upstream failure, never catalogue text."""
+    client = HTTPClient()
+    try:
+        response = _FakeResponse(status_code=503, text="<h1>unavailable</h1>")
+        monkeypatch.setattr(client._session, "get", lambda url, **kw: response)
+
+        with pytest.raises(HTTPError, match="HTTP 503") as exc_info:
+            client.get_text("https://raw.example.test/catalogue.md", no_cache=True)
+
+        assert exc_info.value.status_code == 503
     finally:
         client.close()
 
@@ -278,27 +338,39 @@ def test_find_exploits_with_status_rate_limited_github(monkeypatch) -> None:
     def _rl(cve_id: str, limit: int | None = None) -> list[Exploit]:
         raise RateLimitError("gh throttled", status_code=403)
 
-    monkeypatch.setattr(svc._github, "search_pocs", _rl)
-    monkeypatch.setattr(svc._exploits, "search_all", lambda cve_id, limit=None: [])
+    monkeypatch.setattr(svc._github, "search_pocs_with_detail", _rl)
+    _stub_database_sources(monkeypatch, svc)
 
     result = svc.find_exploits_with_status(CVE)
     assert isinstance(result, ExploitFindResult)
     statuses = {s.name: s.status for s in result.sources}
     assert statuses["github"] is FetchStatus.RATE_LIMITED
-    assert statuses["db"] is FetchStatus.EMPTY
+    assert statuses["metasploit"] is FetchStatus.EMPTY
+    assert statuses["exploitdb"] is FetchStatus.EMPTY
+    assert statuses["nuclei"] is FetchStatus.EMPTY
     assert result.exploits == []  # no results, but caller can SEE why
 
 
 def test_find_exploits_with_status_empty_is_empty(monkeypatch) -> None:
     """A genuinely empty (successful) lookup is EMPTY, distinct from a failure."""
     svc = ExploitService()
-    monkeypatch.setattr(svc._github, "search_pocs", lambda cve_id, limit=None: [])
-    monkeypatch.setattr(svc._exploits, "search_all", lambda cve_id, limit=None: [])
+    monkeypatch.setattr(
+        svc._github,
+        "search_pocs_with_detail",
+        lambda cve_id, limit=None: SimpleNamespace(
+            exploits=[],
+            detail="no results",
+            status=SourceStatus(name="github", status=FetchStatus.EMPTY),
+        ),
+    )
+    _stub_database_sources(monkeypatch, svc)
 
     result = svc.find_exploits_with_status(CVE)
     statuses = {s.name: s.status for s in result.sources}
     assert statuses["github"] is FetchStatus.EMPTY
-    assert statuses["db"] is FetchStatus.EMPTY
+    assert statuses["metasploit"] is FetchStatus.EMPTY
+    assert statuses["exploitdb"] is FetchStatus.EMPTY
+    assert statuses["nuclei"] is FetchStatus.EMPTY
 
 
 def test_find_exploits_with_status_network_error_degrades(monkeypatch) -> None:
@@ -309,15 +381,50 @@ def test_find_exploits_with_status_network_error_degrades(monkeypatch) -> None:
         raise HTTPError("NVD down", status_code=503)
 
     db_hit = Exploit(source=ExploitSource.METASPLOIT, url="msf://x", title="mod")
-    monkeypatch.setattr(svc._github, "search_pocs", _net)
-    monkeypatch.setattr(svc._exploits, "search_all", lambda cve_id: [db_hit])
+    monkeypatch.setattr(svc._github, "search_pocs_with_detail", _net)
+    _stub_database_sources(monkeypatch, svc, metasploit=[db_hit])
 
     result = svc.find_exploits_with_status(CVE)
     statuses = {s.name: s.status for s in result.sources}
     assert statuses["github"] is FetchStatus.ERROR
-    assert statuses["db"] is FetchStatus.OK
+    assert statuses["metasploit"] is FetchStatus.OK
     # The aggregate still returns the source that succeeded.
     assert [e.source for e in result.exploits] == [ExploitSource.METASPLOIT]
+
+
+def test_find_exploits_with_status_preserves_partial_github_degradation(
+    monkeypatch,
+) -> None:
+    """Hits must not erase a failed GitHub sub-source from aggregate health."""
+    svc = ExploitService()
+    hit = _fake_pocs(1)[0]
+    partial = SimpleNamespace(
+        exploits=[hit],
+        detail="results available; github_search:rate_limited",
+        status=SourceStatus(
+            name="github",
+            status=FetchStatus.RATE_LIMITED,
+            count=1,
+            category="rate_limited",
+            retryable=True,
+            detail="results available; github_search:rate_limited",
+        ),
+    )
+    monkeypatch.setattr(svc._github, "search_pocs", lambda _cve, limit=None: [hit])
+    monkeypatch.setattr(
+        svc._github,
+        "search_pocs_with_detail",
+        lambda _cve, limit=None: partial,
+    )
+    _stub_database_sources(monkeypatch, svc)
+
+    result = svc.find_exploits_with_status(CVE)
+
+    github = next(status for status in result.sources if status.name == "github")
+    assert result.exploits[0].url == hit.url
+    assert github.status is FetchStatus.RATE_LIMITED
+    assert github.count == 1
+    assert github.retryable is True
 
 
 def test_find_exploits_with_status_propagates_typeerror(monkeypatch) -> None:
@@ -327,7 +434,7 @@ def test_find_exploits_with_status_propagates_typeerror(monkeypatch) -> None:
     def _bug(cve_id: str, limit: int | None = None) -> list[Exploit]:
         raise TypeError("bug in our own code")
 
-    monkeypatch.setattr(svc._github, "search_pocs", _bug)
+    monkeypatch.setattr(svc._github, "search_pocs_with_detail", _bug)
 
     with pytest.raises(TypeError):
         svc.find_exploits_with_status(CVE)
@@ -344,11 +451,60 @@ def test_find_github_pocs_with_status_rate_limited(monkeypatch) -> None:
     def _rl(cve_id: str, limit: int | None = None) -> list[Exploit]:
         raise RateLimitError("throttled", status_code=429)
 
-    monkeypatch.setattr(svc._github, "search_pocs", _rl)
+    monkeypatch.setattr(svc._github, "search_pocs_with_detail", _rl)
     result = svc.find_github_pocs_with_status(CVE, limit=5)
     assert result.exploits == []
     assert len(result.sources) == 1
     assert result.sources[0].status is FetchStatus.RATE_LIMITED
+
+
+def test_find_github_pocs_status_detail_is_request_local(monkeypatch) -> None:
+    """Concurrent requests must not read another request's source diagnostics."""
+    first_started = threading.Event()
+    second_set_detail = threading.Event()
+
+    class InterleavingGitHub:
+        last_search_detail = ""
+
+        def search_pocs(self, cve_id: str, limit: int | None = None) -> list[Exploit]:
+            if cve_id == "CVE-2021-44228":
+                self.last_search_detail = "detail-a"
+                first_started.set()
+                assert second_set_detail.wait(timeout=2)
+            else:
+                assert first_started.wait(timeout=2)
+                self.last_search_detail = "detail-b"
+                second_set_detail.set()
+            return []
+
+        def search_pocs_with_detail(
+            self, cve_id: str, limit: int | None = None
+        ) -> SimpleNamespace:
+            detail = "detail-a" if cve_id == "CVE-2021-44228" else "detail-b"
+            return SimpleNamespace(
+                exploits=[],
+                detail=detail,
+                status=SourceStatus(
+                    name="github",
+                    status=FetchStatus.EMPTY,
+                    detail=detail,
+                ),
+            )
+
+        def close(self) -> None:
+            pass
+
+    svc = ExploitService(github_client=InterleavingGitHub())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_pocs_from_cve_references", lambda _cve: [])
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(svc.find_github_pocs_with_status, "CVE-2021-44228")
+        second = executor.submit(svc.find_github_pocs_with_status, "CVE-2024-3094")
+        first_detail = first.result(timeout=3).sources[0].detail
+        second_detail = second.result(timeout=3).sources[0].detail
+
+    assert first_detail == "detail-a"
+    assert second_detail == "detail-b"
 
 
 def test_legacy_find_github_pocs_still_degrades_on_rate_limit(monkeypatch) -> None:
@@ -370,8 +526,8 @@ def test_legacy_find_exploits_does_not_raise_on_rate_limit(monkeypatch) -> None:
     def _rl(cve_id: str, limit: int | None = None) -> list[Exploit]:
         raise RateLimitError("throttled", status_code=403)
 
-    monkeypatch.setattr(svc._github, "search_pocs", _rl)
-    monkeypatch.setattr(svc._exploits, "search_all", lambda cve_id, limit=None: [])
+    monkeypatch.setattr(svc._github, "search_pocs_with_detail", _rl)
+    _stub_database_sources(monkeypatch, svc)
     assert svc.find_exploits(CVE) == []  # no crash, just empty
 
 
@@ -410,7 +566,7 @@ def test_adapter_find_github_pocs_with_sources_reports_rate_limit(monkeypatch) -
     def _rl(cve_id: str, limit: int | None = None) -> list[Exploit]:
         raise RateLimitError("throttled", status_code=403)
 
-    monkeypatch.setattr(adapter._exploit._github, "search_pocs", _rl)
+    monkeypatch.setattr(adapter._exploit._github, "search_pocs_with_detail", _rl)
     out = adapter.find_github_pocs_with_sources(CVE, limit=5)
 
     assert out["pocs"] == []
@@ -424,11 +580,98 @@ def test_adapter_find_github_pocs_with_sources_reports_rate_limit(monkeypatch) -
 def test_adapter_find_github_pocs_with_sources_ok(monkeypatch) -> None:
     adapter = mcp_server.ServiceAdapter()
     monkeypatch.setattr(
-        adapter._exploit._github, "search_pocs", _fake_search(4)
+        adapter._exploit._github,
+        "search_pocs_with_detail",
+        lambda cve_id, limit=None: SimpleNamespace(
+            exploits=_fake_search(4)(cve_id, limit=limit),
+            detail="test indexes",
+            status=SourceStatus(
+                name="github",
+                status=FetchStatus.OK,
+                count=min(4, limit or 4),
+                detail="test indexes",
+            ),
+        ),
     )
     out = adapter.find_github_pocs_with_sources(CVE, limit=3)
     assert len(out["pocs"]) == 3
     assert out["sources"][0]["status"] == "ok"
+
+
+def test_adapter_find_exploits_with_sources_normalizes_aggregate_status() -> None:
+    adapter = mcp_server.ServiceAdapter.__new__(mcp_server.ServiceAdapter)
+
+    class _ExploitSource:
+        def find_exploits_with_status(self, _cve_id: str) -> ExploitFindResult:
+            return ExploitFindResult(
+                exploits=_fake_pocs(1),
+                sources=[SourceStatus(name="github", status=FetchStatus.OK, count=1)],
+            )
+
+    adapter._exploit = _ExploitSource()
+
+    out = adapter.find_exploits_with_sources(CVE)
+
+    assert len(out["exploits"]) == 1
+    assert out["sources"] == [
+        {"source": "github", "status": "ok", "count": 1, "retryable": False}
+    ]
+
+
+def test_adapter_normalizes_lab_and_bug_bounty_source_health() -> None:
+    adapter = mcp_server.ServiceAdapter.__new__(mcp_server.ServiceAdapter)
+    adapter._lab = SimpleNamespace(
+        find_labs_with_status=lambda _cve: SimpleNamespace(
+            labs=[],
+            sources=[
+                SourceStatus(
+                    name="vulhub",
+                    status=FetchStatus.ERROR,
+                    category="network_error",
+                    retryable=True,
+                )
+            ],
+        )
+    )
+    adapter._bb = SimpleNamespace(
+        find_reports_with_status=lambda _cve: SimpleNamespace(
+            reports=[],
+            sources=[
+                SourceStatus(name="hackerone", status=FetchStatus.EMPTY)
+            ],
+        )
+    )
+
+    labs = adapter.find_labs_with_sources(CVE)
+    reports = adapter.find_bug_bounty_reports_with_sources(CVE)
+
+    assert labs["sources"][0]["status"] == "error"
+    assert labs["sources"][0]["category"] == "network_error"
+    assert reports["sources"][0]["status"] == "empty"
+
+
+def test_adapter_database_tool_does_not_turn_source_error_into_not_found() -> None:
+    adapter = mcp_server.ServiceAdapter.__new__(mcp_server.ServiceAdapter)
+
+    class _ExploitSource:
+        def find_db_exploits_with_status(self, _cve_id: str) -> ExploitFindResult:
+            return ExploitFindResult(
+                exploits=[],
+                sources=[
+                    SourceStatus(
+                        name="exploitdb",
+                        status=FetchStatus.ERROR,
+                        category="network_error",
+                        retryable=True,
+                        detail="HTTPError",
+                    )
+                ],
+            )
+
+    adapter._exploit = _ExploitSource()
+
+    with pytest.raises(HTTPError):
+        adapter.find_exploitdb_entry(CVE)
 
 
 def test_adapter_find_github_pocs_does_not_swallow_typeerror(monkeypatch) -> None:
@@ -461,7 +704,12 @@ def test_generate_json_report_includes_sources_and_uses_with_status(
             "id": cve_id,
             "description": "test",
             "cvss": {"version": "3.1", "score": 9.8, "severity": "CRITICAL", "vector_string": None},
-            "epss_score": 0.9,
+            "epss_score": None,
+            "epss_source": {
+                "status": "error",
+                "category": "rate_limited",
+                "retryable": True,
+            },
             "kev_status": True,
             "cwes": [],
             "references": [],
@@ -472,8 +720,28 @@ def test_generate_json_report_includes_sources_and_uses_with_status(
             "state": "PUBLISHED",
         },
     )
-    monkeypatch.setattr(adapter, "find_labs", lambda _cve: [])
-    monkeypatch.setattr(adapter, "find_bug_bounty_reports", lambda _cve: [])
+    monkeypatch.setattr(
+        adapter,
+        "find_labs_with_sources",
+        lambda _cve: {
+            "labs": [],
+            "sources": [
+                SourceStatus(
+                    name="vulhub", status=FetchStatus.ERROR, category="network_error"
+                ).to_dict()
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        adapter,
+        "find_bug_bounty_reports_with_sources",
+        lambda _cve: {
+            "reports": [],
+            "sources": [
+                SourceStatus(name="hackerone", status=FetchStatus.EMPTY).to_dict()
+            ],
+        },
+    )
 
     statuses = [
         SourceStatus(name="github", status=FetchStatus.RATE_LIMITED, count=0, retryable=True),
@@ -491,9 +759,15 @@ def test_generate_json_report_includes_sources_and_uses_with_status(
     assert entry["exploits"] == []
     assert "sources" in entry
     by_name = {s["source"]: s for s in entry["sources"]}
+    assert by_name["epss"]["status"] == "rate_limited"
+    assert by_name["epss"]["category"] == "rate_limited"
+    assert by_name["cisa_kev"]["status"] == "ok"
     assert by_name["github"]["status"] == "rate_limited"
     assert by_name["github"]["retryable"] is True
     assert by_name["db"]["status"] == "empty"
+    assert by_name["vulhub"]["status"] == "error"
+    assert by_name["hackerone"]["status"] == "empty"
+    assert all("No public PoC" not in reason for reason in entry["triage"]["reasons"])
 
 
 def test_scope_monitor_fetch_raises_instead_of_silent_empty(
@@ -615,8 +889,16 @@ def test_generate_html_report_renders_source_status(
             "state": "PUBLISHED",
         },
     )
-    monkeypatch.setattr(adapter, "find_labs", lambda _cve: [])
-    monkeypatch.setattr(adapter, "find_bug_bounty_reports", lambda _cve: [])
+    monkeypatch.setattr(
+        adapter,
+        "find_labs_with_sources",
+        lambda _cve: {"labs": [], "sources": []},
+    )
+    monkeypatch.setattr(
+        adapter,
+        "find_bug_bounty_reports_with_sources",
+        lambda _cve: {"reports": [], "sources": []},
+    )
     statuses = [
         SourceStatus(name="github", status=FetchStatus.RATE_LIMITED, count=0, retryable=True),
         SourceStatus(name="db", status=FetchStatus.EMPTY, count=0),

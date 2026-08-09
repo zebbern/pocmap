@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-08-10
+
+### Added
+
+- Release tags now reuse the full CI gate, validate tag/package/changelog agreement,
+  smoke the exact built wheel with the MCP extra and packaged resources, and publish
+  only that tested artifact. CI also exercises declared lowest direct dependencies.
+- Scheduled installed-product smoke covers real CLI and MCP paths, source-health
+  payloads, package discovery, and known GitHub PoC recall.
+
+### Fixed
+
+- Upstream failures no longer become authoritative empty results across NVD/CPE,
+  ATT&CK, GitHub, exploit databases, labs, bug-bounty sources, KEV, reports, or MCP resources.
+  KEV is now tri-state (`true` / `false` / `null`) when its catalogue is unavailable.
+- Request diagnostics for recent-CVE and GitHub searches are returned atomically
+  instead of through mutable shared state, preventing cross-request contamination.
+- Project `.env` files no longer mutate process environment state or alter Requests'
+  proxy/CA/`.netrc` trust setting. Standard process-level inheritance remains enabled
+  and can be disabled explicitly with `POCMAP_HTTP_TRUST_ENV=0`.
+- Public CLI examples, playbooks, the MCP manifest, and generated reference pages are
+  executable/checkable contracts rather than manually duplicated claims.
+- Removed the inert `bulk --threads` option; the underlying services and third-party
+  plugin instances do not provide a thread-safety contract, so pretending bulk work
+  was safely concurrent could corrupt lazy source state.
+- Same-query `latest --diff` and `discover --diff` updates now use a per-query OS
+  advisory lock, so concurrent processes cannot diff against or overwrite a stale
+  snapshot baseline while unrelated queries remain independent.
+
 ## [2.8.2] - 2026-08-03
 
 Precision / agent-usability cut after 2.8.1 smoke feedback.
@@ -926,7 +955,8 @@ causes. **`discover` results will shift between confidence tiers** — see *Chan
 - CVE/PoC/exploit-discovery toolkit: a Typer CLI, a FastMCP server exposing 19 tools,
   a synchronous Python API, and the bug-bounty toolkit (checklists, playbooks, scoring).
 
-[Unreleased]: https://github.com/zebbern/pocmap/compare/v2.7.0...HEAD
+[Unreleased]: https://github.com/zebbern/pocmap/compare/v2.9.0...HEAD
+[2.9.0]: https://github.com/zebbern/pocmap/compare/v2.8.2...v2.9.0
 [2.7.0]: https://github.com/zebbern/pocmap/compare/v2.6.7...v2.7.0
 [2.2.0]: https://github.com/zebbern/pocmap/releases/tag/v2.2.0
 [2.1.0]: https://github.com/zebbern/pocmap/releases/tag/v2.1.0

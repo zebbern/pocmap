@@ -19,6 +19,7 @@ network or DNS call is ever made. ``test_ssrf.py`` proves the SSRF guard on
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,33 @@ def client_with_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 # ---------------------------------------------------------------------------
 # Unit: HTTPCache in isolation
 # ---------------------------------------------------------------------------
+
+
+def test_http_client_uses_requests_environment_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configured = dataclasses.replace(http_mod.settings, http_trust_env=True)
+    monkeypatch.setattr(http_mod, "settings", configured)
+
+    client = HTTPClient()
+    try:
+        assert client._session.trust_env is True
+    finally:
+        client.close()
+
+
+def test_http_client_allows_explicit_requests_environment_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configured = dataclasses.replace(http_mod.settings, http_trust_env=False)
+    monkeypatch.setattr(http_mod, "settings", configured)
+
+    client = HTTPClient()
+    try:
+        assert client._session.trust_env is False
+    finally:
+        client.close()
+
 
 def test_make_key_is_stable_and_param_order_insensitive() -> None:
     k1 = HTTPCache.make_key("GET", "https://x/y", {"a": 1, "b": 2})

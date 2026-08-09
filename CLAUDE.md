@@ -27,11 +27,11 @@ Defaulting to internal knowledge often leads to outdated implementations. For ex
 ## Commands
 - Install (PyPI): `pip install "pocmap[server]"` (omit `[server]` for CLI-only)
 - Install (dev clone): `pip install -e ".[server,dev]"` (pytest, mypy, ruff + the MCP SDK);
-  docs site: `pip install -e ".[docs]"` then `python scripts/generate_mcp_docs.py && mkdocs build --strict`
+  docs site: `pip install -e ".[server,docs]"` then `python scripts/generate_mcp_docs.py --check && mkdocs build --strict`
 - Run CLI: `pocmap lookup CVE-2021-44228`  (or `python -m pocmap ...`); full command list: `python -m pocmap --help`
 - Lint: `ruff check src/pocmap`
-- Type check: `mypy src/pocmap`   (strict mode is on in `pyproject.toml`; `pocmap.mcp_server` is excluded)
-- Run MCP server: `uvx --from pocmap[server] pocmap-mcp` or installed `pocmap-mcp` / `python -m pocmap.mcp_server` (add `--transport sse|http`, `--host`, `--port`, `--debug`)
+- Type check: `mypy src`   (strict mode is on in `pyproject.toml`)
+- Run MCP server: `uvx --from 'pocmap[server]' pocmap-mcp` or installed `pocmap-mcp` / `python -m pocmap.mcp_server` (add `--transport sse|http`, `--host`, `--port`, `--debug`)
 - Tests: `pytest` works and is offline by default; see Testing below.
 
 ## Stack
@@ -63,7 +63,7 @@ Tests live in `tests/`. `pytest` works and is **offline by default** — `pyproj
 ```bash
 pytest                              # offline default run (native tests + import-time script suites)
 pytest tests/test_ssrf.py -q        # native regression tests (SSRF, EPSS scale, HTML report)
-python tests/test_edge_cases.py     # offline characterization suite (48 checks) — also a direct runner
+python tests/test_edge_cases.py     # offline characterization suite (51 checks) — also a direct runner
 ```
 - **Native pytest tests** (real `assert`s) are now the bulk of coverage — SSRF, EPSS scale, HTML report,
   cache, output/renderers/SARIF, snapshot-diff, offline, doctor, CLI formats/features, notify, and plugins
@@ -74,7 +74,7 @@ python tests/test_edge_cases.py     # offline characterization suite (48 checks)
   are `network`-marked and excluded from the default `pytest` run.
 
 ## Release / CI
-- CI (`.github/workflows/ci.yml`): ruff + `mypy --strict` (blocking) + offline `pytest` on Python 3.10/3.11/3.12.
+- CI (`.github/workflows/ci.yml`): ruff + `mypy --strict` (blocking) + offline `pytest` on Python 3.10–3.13, plus exact-wheel and lowest-direct-dependency smoke jobs.
 - Cut a release (`.github/workflows/release.yml`): bump `__version__` in `src/pocmap/__init__.py`
   (single source of truth — `pyproject.toml` reads it dynamically), update `CHANGELOG.md`, commit, then
   `git tag vX.Y.Z && git push origin vX.Y.Z`. The tag triggers a PyPI publish via Trusted Publishing
@@ -91,7 +91,7 @@ python tests/test_edge_cases.py     # offline characterization suite (48 checks)
   `POCMAP_REQUEST_TIMEOUT`) and `GITHUB_API_TOKEN` (not `POCMAP_GITHUB_TOKEN`). Trust `config.py`.
 
 ## Conventions / Gotchas
-- ruff: line length 100, `E501` ignored; rule sets `E,F,W,I,N,UP,B,C4,SIM` (see `pyproject.toml`).
+- ruff: line length 100, `E501` ignored; rule sets `E,F,W,I,N,UP,B,C4,SIM,S,RUF100` (see `pyproject.toml`).
 - Public Python API is **synchronous**. Real method names live in `services/` (e.g. `CVEService().get_cve_info(cve)`),
   not the async `lookup_cve()` shown in some skill examples. Verify against the source, not the skill docs.
 - Services are used as context managers in the CLI (`with CVEService() as svc: ...`).

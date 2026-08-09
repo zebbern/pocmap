@@ -17,8 +17,9 @@ from pocmap.mcp.server import _svc
         "then enriches each CVE with CVSS scoring, CISA KEV status, and PoC availability from GitHub. "
         "Results can be filtered by severity, KEV status, minimum EPSS score, and PoC availability. "
         "Response includes filter_stats (fetched/after_severity/after_epss/after_poc/returned and "
-        "poc_check ok/empty/error/rate_limited/unknown counts). Rate-limited PoC checks are "
-        "kept as poc_unknown (not dropped as 'no PoC'). "
+        "poc_check ok/empty/error/rate_limited/unknown counts), request-local source health, and a "
+        "complete flag. Inconclusive or offline PoC checks "
+        "are retained with has_poc=null and counted as unknown, not reported as 'no PoC'. "
         "Each cve_info includes a triage summary. Cold start / first call can take 10–30s. "
         "Use for emerging threats, disclosure monitoring, or daily/weekly briefings."
     ),
@@ -59,7 +60,11 @@ def find_recent_exploits(
     Returns:
         Dict with success (bool), total (int), query (echoed filter
         parameters), and cves -- a list of
-        {cve_info, has_poc, poc_sources, discovered_at}. CVE fields stay
+        {cve_info, has_poc, poc_sources, discovered_at}. ``has_poc`` is
+        true, false, or null; null means source checks were inconclusive.
+        ``filter_stats.poc_check`` reports source-check outcomes;
+        ``filter_stats.sources`` and ``complete`` expose partial NVD/EPSS/KEV
+        or PoC enrichment. CVE fields stay
         nested under ``cve_info`` (not hoisted). ``cve_info`` uses the
         same normalizer as ``lookup_cve``: ``cvss.score``, ``epss_score``
         on 0.0--1.0, ``references`` as a list, plus ``affected_products``.

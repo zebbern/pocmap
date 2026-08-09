@@ -295,10 +295,12 @@ def test_failed_enrichment_degrades_but_still_returns_results() -> None:
     osv.query.return_value = [_record("GHSA-a", cve="CVE-1", vector=V3_HIGH, fixed=["1"])]
     cveorg = MagicMock()
     cveorg.epss_scores.side_effect = RuntimeError("epss feed down")
+    cveorg.kev_ids.side_effect = RuntimeError("kev feed down")
     svc = PackageService(osv_client=osv, cveorg_client=cveorg)
     result = svc.discover_package("PyPI", "django")
     assert result.total_found == 1
     assert result.vulnerabilities[0].epss is None
+    assert result.vulnerabilities[0].kev_status is None
     assert "epss" not in result.search_sources
 
 
@@ -379,6 +381,19 @@ def test_an_unavailable_kev_catalogue_is_not_claimed_as_a_source() -> None:
     result = PackageService(osv_client=osv, cveorg_client=cveorg).discover_package("PyPI", "django")
     assert "epss" in result.search_sources
     assert "cisa_kev" not in result.search_sources
+    assert result.vulnerabilities[0].kev_status is None
+
+
+def test_loaded_kev_catalogue_can_authoritatively_report_not_listed() -> None:
+    svc = _service(
+        [_record("GHSA-a", cve="CVE-1", vector=V3_HIGH, fixed=["1"])],
+        kev={"CVE-2"},
+    )
+
+    result = svc.discover_package("PyPI", "django")
+
+    assert "cisa_kev" in result.search_sources
+    assert result.vulnerabilities[0].kev_status is False
 
 
 def test_cvss_vector_is_the_one_the_score_came_from() -> None:

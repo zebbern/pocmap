@@ -39,10 +39,10 @@ from pocmap.services.cve_service import CVEService
 from pocmap.services.exploit_service import ExploitService
 from pocmap.services.lab_service import LabService
 from pocmap.utils.http import (
+    FetchStatus,
     NotFoundError,
-    OfflineError,
+    SourceStatus,
     ValidationError,
-    is_programming_error,
 )
 from pocmap.utils.validators import validate_cve_id
 
@@ -67,6 +67,7 @@ tbody tr:hover{{background:#fff5f7;}}
 tbody tr:last-child td{{border-bottom:none;}}
 .badge{{padding:.25rem .75rem;border-radius:999px;font-size:.85rem;font-weight:600;display:inline-block;white-space:nowrap;}}
 .badge.yes{{background:#d4edda;color:#155724;}}.badge.no{{background:#f8d7da;color:#721c24;}}
+.badge.unknown{{background:#fff3cd;color:#664d03;}}
 .severity-critical{{background:#dc3545;color:white;}}.severity-high{{background:#fd7e14;color:white;}}
 .severity-medium{{background:#ffc107;color:#212529;}}.severity-low{{background:#28a745;color:white;}}
 .severity-unknown{{background:#6c757d;color:white;}}
@@ -122,6 +123,58 @@ def _safe_href(url: str) -> str:
     except ValueError:
         pass
     return "#"
+
+
+def _empty_source_cell(source_status: dict[str, str], *names: str) -> str:
+    """Render no-result HTML as unknown when any relevant source degraded."""
+    degraded = any(
+        source_status.get(name) in {"error", "rate_limited"}
+        for name in (*names, "all")
+    )
+    badge, label = ("unknown", "Unknown") if degraded else ("no", "No")
+    return f"<td><span class='badge {badge}'>{label}</span></td>"
+
+
+def _kev_source_status(cve_info: Any) -> SourceStatus:
+    """Normalize nullable KEV enrichment into report source health."""
+    if isinstance(cve_info.kev_status, bool):
+        return SourceStatus(
+            name="cisa_kev",
+            status=(
+                FetchStatus.OK if cve_info.kev_status else FetchStatus.EMPTY
+            ),
+            count=int(cve_info.kev_status),
+        )
+    health = cve_info.kev_source
+    return SourceStatus(
+        name="cisa_kev",
+        status=(
+            FetchStatus.RATE_LIMITED
+            if health.category == "rate_limited"
+            else FetchStatus.ERROR
+        ),
+        category=health.category or "unknown",
+        retryable=health.retryable,
+    )
+
+
+def _epss_source_status(cve_info: Any) -> SourceStatus:
+    """Normalize FIRST EPSS enrichment into report source health."""
+    if cve_info.epss is not None:
+        return SourceStatus(name="epss", status=FetchStatus.OK, count=1)
+    health = cve_info.epss_source
+    if health.status.value == "ok":
+        return SourceStatus(name="epss", status=FetchStatus.EMPTY)
+    return SourceStatus(
+        name="epss",
+        status=(
+            FetchStatus.RATE_LIMITED
+            if health.category == "rate_limited"
+            else FetchStatus.ERROR
+        ),
+        category=health.category or "unknown",
+        retryable=health.retryable,
+    )
 
 
 class ReportService:
@@ -183,20 +236,26 @@ class ReportService:
         # Get CVE info
         cve_info = self._cve.get_cve_info(cve_id)
 
-        # Find exploits
-        exploits = self._exploit.find_exploits(cve_id)
-
-        # Find labs
-        labs = self._lab.find_labs(cve_id)
-
-        # Find bug bounty reports
-        bb_reports = self._bb.find_reports(cve_id)
+        exploit_result = self._exploit.find_exploits_with_status(cve_id)
+        lab_result = self._lab.find_labs_with_status(cve_id)
+        bb_result = self._bb.find_reports_with_status(cve_id)
+        sources = [
+            status.to_dict()
+            for status in [
+                _epss_source_status(cve_info),
+                _kev_source_status(cve_info),
+                *exploit_result.sources,
+                *lab_result.sources,
+                *bb_result.sources,
+            ]
+        ]
 
         return ReportEntry(
             cve_info=cve_info,
-            exploits=exploits,
-            labs=labs,
-            bb_reports=bb_reports,
+            exploits=exploit_result.exploits,
+            labs=lab_result.labs,
+            bb_reports=bb_result.reports,
+            sources=sources,
         )
 
     def generate_bulk_report(self, cve_ids: list[str]) -> MultiReport:
@@ -217,13 +276,8 @@ class ReportService:
                 logger.warning("Skipping %s: %s", cve_id, exc)
                 continue
             except Exception as exc:
-                # Offline cache-miss must abort the whole bulk run distinctly
-                # rather than silently skipping every CVE (which would look like
-                # "no valid entries"); a programming bug likewise must surface.
-                if is_programming_error(exc) or isinstance(exc, OfflineError):
-                    raise
                 logger.error("Error processing %s: %s", cve_id, exc)
-                continue
+                raise
 
         return MultiReport(entries=entries)
 
@@ -311,6 +365,10 @@ class ReportService:
         rows = ""
         for cve_id, entry in report.entries.items():
             cve = entry.cve_info
+            source_status = {
+                str(source.get("source")): str(source.get("status"))
+                for source in entry.sources
+            }
 
             # GitHub cell
             gh_exploits = [e for e in entry.exploits if e.source == ExploitSource.GITHUB]
@@ -321,7 +379,7 @@ class ReportService:
                     f"target='_blank'>Yes ({len(gh_exploits)})</a></span></td>"
                 )
             else:
-                gh_td = "<td><span class='badge no'>No</span></td>"
+                gh_td = _empty_source_cell(source_status, "github")
 
             # ExploitDB cell
             edb = [e for e in entry.exploits if e.source == ExploitSource.EXPLOITDB]
@@ -332,7 +390,7 @@ class ReportService:
                     f"rel='noopener noreferrer'>Yes</a></span></td>"
                 )
             else:
-                edb_td = "<td><span class='badge no'>No</span></td>"
+                edb_td = _empty_source_cell(source_status, "exploitdb")
 
             # Metasploit cell
             msf = [e for e in entry.exploits if e.source == ExploitSource.METASPLOIT]
@@ -343,7 +401,7 @@ class ReportService:
                     f"rel='noopener noreferrer'>Yes</a></span></td>"
                 )
             else:
-                msf_td = "<td><span class='badge no'>No</span></td>"
+                msf_td = _empty_source_cell(source_status, "metasploit")
 
             # Nuclei cell
             nuc = [e for e in entry.exploits if e.source == ExploitSource.NUCLEI]
@@ -354,7 +412,7 @@ class ReportService:
                     f"rel='noopener noreferrer'>Yes</a></span></td>"
                 )
             else:
-                nuc_td = "<td><span class='badge no'>No</span></td>"
+                nuc_td = _empty_source_cell(source_status, "nuclei")
 
             # Severity cell (colored badge)
             severity = cve.cvss.severity.value if cve.cvss else "UNKNOWN"
@@ -380,7 +438,7 @@ class ReportService:
                 )
                 labs_td = f"<td>{lab_links}</td>"
             else:
-                labs_td = "<td><span class='badge no'>No</span></td>"
+                labs_td = _empty_source_cell(source_status, "vulhub", "hackthebox")
 
             # Bug Bounty cell
             if entry.bb_reports:
@@ -392,7 +450,10 @@ class ReportService:
                 )
                 bb_td = f"<td>{bb_links}</td>"
             else:
-                bb_td = "<td><span class='badge no'>No</span></td>"
+                bb_td = _empty_source_cell(
+                    source_status,
+                    "hackerone", "pentesterland", "bugbounty_hunting"
+                )
 
             # References cell
             if cve.references:
@@ -411,8 +472,12 @@ class ReportService:
                 else "N/A"
             )
             epss_val = cve.epss if cve.epss is not None else "N/A"
-            kev_class = "yes" if cve.kev_status else "no"
-            kev_val = "Yes" if cve.kev_status else "No"
+            if cve.kev_status is True:
+                kev_class, kev_val = "yes", "Yes"
+            elif cve.kev_status is False:
+                kev_class, kev_val = "no", "No"
+            else:
+                kev_class, kev_val = "unknown", "Unknown"
 
             # Emit exactly the 13 header columns in order:
             # CVE ID, Severity, CVSS, EPSS, KEV, Description, GitHub PoC,

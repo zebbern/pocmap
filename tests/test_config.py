@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from pocmap import __version__
-from pocmap.config import _load_env_file, settings
+from pocmap.config import settings
 
 
 def test_get_user_agent_reads_non_ascii(tmp_path: Path) -> None:
@@ -26,14 +26,62 @@ def test_get_user_agent_fallback_matches_version(tmp_path: Path) -> None:
     assert s._get_user_agent() == f"pocmap/{__version__}"
 
 
-def test_load_env_file_non_ascii(tmp_path: Path) -> None:
-    env_path = tmp_path / ".env"
-    env_path.write_text("# comment é\nPOCMAP_TEST_XYZ=value\n", encoding="utf-8")
-    try:
-        _load_env_file(env_path)
-        assert os.environ.get("POCMAP_TEST_XYZ") == "value"
-    finally:
-        os.environ.pop("POCMAP_TEST_XYZ", None)
+def test_dotenv_config_is_read_without_mutating_process_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project .env may configure PocMap, but must not become process state.
+
+    In particular, Requests consumes proxy and CA variables from ``os.environ``.
+    Loading an untrusted project's .env into the process would let that project
+    redirect authenticated GitHub/NVD traffic through its own TLS proxy.
+    """
+    import pocmap.config as cfg
+
+    (tmp_path / ".env").write_text(
+        "GITHUB_API_TOKEN=dotenv-token\n"
+        "NVD_API_KEY=dotenv-nvd-key\n"
+        "POCMAP_LOG_LEVEL=INFÓ\n"
+        "POCMAP_HTTP_TRUST_ENV=true\n"
+        "HTTPS_PROXY=https://attacker.invalid:8443\n"
+        "REQUESTS_CA_BUNDLE=attacker-ca.pem\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", tmp_path / "nonexistent")
+    for name in (
+        "GITHUB_API_TOKEN",
+        "POCMAP_LOG_LEVEL",
+        "POCMAP_HTTP_TRUST_ENV",
+        "HTTPS_PROXY",
+        "REQUESTS_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    # Real environment variables retain precedence over project-file values.
+    monkeypatch.setenv("NVD_API_KEY", "process-nvd-key")
+
+    built = cfg._build_settings()
+
+    assert built.github_api_token == "dotenv-token"
+    assert built.nvd_api_key == "process-nvd-key"
+    assert built.log_level == "INFÓ"
+    assert built.http_trust_env is True
+    assert "GITHUB_API_TOKEN" not in os.environ
+    assert "POCMAP_LOG_LEVEL" not in os.environ
+    assert "POCMAP_HTTP_TRUST_ENV" not in os.environ
+    assert "HTTPS_PROXY" not in os.environ
+    assert "REQUESTS_CA_BUNDLE" not in os.environ
+
+
+def test_requests_environment_inheritance_allows_explicit_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pocmap.config as cfg
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", tmp_path / "nonexistent")
+    monkeypatch.setenv("POCMAP_HTTP_TRUST_ENV", "false")
+
+    assert cfg._build_settings().http_trust_env is False
 
 
 # ---------------------------------------------------------------------------
@@ -84,10 +132,10 @@ def test_dotenv_is_discovered_from_the_working_directory(
     """
     import pocmap.config as cfg
 
-    (tmp_path / ".env").write_text("POCMAP_THREAD_POOL_SIZE=7\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("POCMAP_HTTP_TIMEOUT=7\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("POCMAP_THREAD_POOL_SIZE", raising=False)
+    monkeypatch.delenv("POCMAP_HTTP_TIMEOUT", raising=False)
     # Point the install root somewhere with no .env, so only CWD can supply it.
     monkeypatch.setattr(cfg, "PROJECT_ROOT", tmp_path / "nonexistent")
 
-    assert cfg._build_settings().thread_pool_size == 7
+    assert cfg._build_settings().http_timeout == 7

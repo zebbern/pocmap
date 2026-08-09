@@ -16,6 +16,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from pocmap.models import (
     BugBountyReport,
     BugBountySource,
@@ -31,6 +33,7 @@ from pocmap.models import (
     Severity,
 )
 from pocmap.services.report_service import ReportService, _safe_href
+from pocmap.utils.http import HTTPError, NotFoundError
 
 
 def _build_multireport() -> MultiReport:
@@ -92,6 +95,42 @@ def test_html_body_td_matches_header_th():
         assert td_count == th_count, (
             f"row {i} has {td_count} <td> cells but the header has {th_count} <th>"
         )
+
+
+def test_html_renders_unknown_kev_without_false_negative() -> None:
+    report = MultiReport(
+        entries={
+            "CVE-2024-9999": ReportEntry(
+                cve_info=CVEInfo(id="CVE-2024-9999", kev_status=None)
+            )
+        }
+    )
+
+    html = ReportService()._render_html(report)
+
+    assert "<span class='badge unknown'>Unknown</span>" in html
+
+
+def test_html_renders_failed_empty_source_as_unknown() -> None:
+    report = MultiReport(
+        entries={
+            "CVE-2024-9999": ReportEntry(
+                cve_info=CVEInfo(id="CVE-2024-9999"),
+                sources=[
+                    {
+                        "source": "github",
+                        "status": "rate_limited",
+                        "count": 0,
+                        "retryable": True,
+                    }
+                ],
+            )
+        }
+    )
+
+    html = ReportService()._render_html(report)
+
+    assert "<span class='badge unknown'>Unknown</span>" in html
 
 
 def test_html_neutralizes_javascript_href():
@@ -158,6 +197,31 @@ def test_bulk_report_from_file_reads_utf8_bom(tmp_path: Path, monkeypatch) -> No
 
     assert "CVE-2021-44228" in report.entries
     assert "CVE-2023-38408" in report.entries
+
+
+def test_bulk_report_propagates_operational_cve_lookup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(self: ReportService, cve_id: str) -> ReportEntry:
+        if cve_id.endswith("0001"):
+            return ReportEntry(cve_info=CVEInfo(id=cve_id))
+        raise HTTPError("NVD unavailable", status_code=503)
+
+    monkeypatch.setattr(ReportService, "generate_report", fail)
+
+    with pytest.raises(HTTPError, match="NVD unavailable"):
+        ReportService().generate_bulk_report(["CVE-2024-0001", "CVE-2024-0002"])
+
+
+def test_bulk_report_still_skips_documented_not_found_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(self: ReportService, cve_id: str) -> ReportEntry:
+        raise NotFoundError(cve_id)
+
+    monkeypatch.setattr(ReportService, "generate_report", missing)
+
+    assert ReportService().generate_bulk_report(["CVE-2024-0001"]).entries == {}
 
 
 def test_safe_href_fails_closed_on_dangerous_or_malformed_urls() -> None:

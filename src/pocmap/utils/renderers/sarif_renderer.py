@@ -154,8 +154,10 @@ def render_sarif(cves: list[dict[str, Any]], *, tool_version: str) -> str:
                 "properties": {
                     "cvss": base_score,
                     "epss": cve.get("epss"),
-                    "kev": bool(cve.get("kev_status", False)),
+                    "kev": cve.get("kev_status"),
                     "exploit_count": cve.get("exploit_count"),
+                    "discovery_complete": cve.get("discovery_complete"),
+                    "degraded_sources": cve.get("degraded_sources") or [],
                 },
             }
         )

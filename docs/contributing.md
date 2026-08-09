@@ -74,7 +74,7 @@ git clone https://github.com/zebbern/pocmap.git
 cd pocmap
 python -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev,docs]"
+pip install -e ".[dev,server,docs]"
 
 # Run tests
 pytest -v
@@ -88,4 +88,8 @@ ruff check src/pocmap
 # Build docs
 python scripts/generate_mcp_docs.py
 mkdocs build --strict
+
+# Check release metadata, public CLI snippets/playbooks, and MCP manifest drift
+python scripts/validate_release.py
+python scripts/validate_public_contracts.py
 ```

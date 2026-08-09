@@ -62,10 +62,8 @@ from pocmap.services.snapshot import (
     ChangeReason,
     SnapshotDiff,
     SnapshotRecord,
-    diff_snapshots,
-    load_snapshot,
     make_query_key,
-    save_snapshot,
+    update_snapshot_and_diff,
 )
 from pocmap.utils.cache import HTTPCache
 from pocmap.utils.exit_codes import ExitCode
@@ -77,10 +75,12 @@ from pocmap.utils.formatters import (
     format_recent_cves_table,
 )
 from pocmap.utils.http import (
+    FetchStatus,
     HTTPClient,
     HTTPError,
     NotFoundError,
     OfflineError,
+    SourceStatus,
     ValidationError,
 )
 from pocmap.utils.output import OutputFormat, render, render_to_string
@@ -190,6 +190,14 @@ def _output_payload(
     return render_to_string(tabular_rows, fmt, title=title)
 
 
+def _validated_output_file(output: str) -> Path:
+    """Return a contained output-file path, rejecting directory targets."""
+    path = Path(_safe_path(output))
+    if output.endswith(("/", "\\")) or path.is_dir():
+        raise ValueError(f"Output path is a directory, not a file: {output}")
+    return path
+
+
 def _resolve_output(
     ctx: typer.Context,
     output_format: OutputFormat | None,
@@ -244,6 +252,17 @@ def _emit_cli_error(exc: Exception, *, fmt: OutputFormat, category: str) -> None
         rprint(f"[red3]Error: {exc}[/red3]")
 
 
+def _prepare_output_file(output: str | None, *, fmt: OutputFormat) -> Path | None:
+    """Validate an optional file destination before any upstream query runs."""
+    if not output:
+        return None
+    try:
+        return _validated_output_file(output)
+    except ValueError as exc:
+        _emit_cli_error(exc, fmt=fmt, category="invalid_input")
+        raise typer.Exit(ExitCode.INVALID_INPUT) from exc
+
+
 # The one, consistent message shown when ``--offline`` hits a cold cache. An
 # offline cache-miss must read as its own thing (UPSTREAM_ERROR, exit 5), never
 # as "not found" (3) or "no results" (2) — a source that is merely unreachable
@@ -269,7 +288,79 @@ def _offline_exit(exc: Exception, *, fmt: OutputFormat) -> typer.Exit:
     return typer.Exit(ExitCode.UPSTREAM_ERROR)
 
 
-def _cve_sarif_dict(cve: CVEInfo, *, exploit_count: int | None) -> dict[str, object]:
+_DEGRADED_SOURCE_STATUSES = frozenset({FetchStatus.ERROR, FetchStatus.RATE_LIMITED})
+
+
+def _source_status_payload(statuses: Iterable[SourceStatus]) -> list[dict[str, Any]]:
+    """Return the public JSON representation of request-local source health."""
+    return [status.to_dict() for status in statuses]
+
+
+def _source_status_complete(statuses: Iterable[SourceStatus]) -> bool:
+    """Whether every queried source produced an authoritative answer."""
+    return all(status.status not in _DEGRADED_SOURCE_STATUSES for status in statuses)
+
+
+def _incomplete_source_message(label: str, statuses: Iterable[SourceStatus]) -> str:
+    """Describe degraded sources without turning their missing rows into a negative."""
+    degraded = [
+        f"{status.name} ({status.category if status.category != 'ok' else status.status.value})"
+        for status in statuses
+        if status.status in _DEGRADED_SOURCE_STATUSES
+    ]
+    return f"{label} search incomplete; unavailable sources: {', '.join(degraded)}"
+
+
+def _kev_source_status(cve: CVEInfo) -> SourceStatus:
+    """Normalize nullable KEV enrichment into the shared source-health contract."""
+    if isinstance(cve.kev_status, bool):
+        return SourceStatus(
+            name="cisa_kev",
+            status=FetchStatus.OK if cve.kev_status else FetchStatus.EMPTY,
+            count=int(cve.kev_status),
+        )
+
+    health = cve.kev_source
+    status = (
+        FetchStatus.RATE_LIMITED
+        if health.category == "rate_limited"
+        else FetchStatus.ERROR
+    )
+    return SourceStatus(
+        name="cisa_kev",
+        status=status,
+        category=health.category or "unknown",
+        retryable=health.retryable,
+    )
+
+
+def _epss_source_status(cve: CVEInfo) -> SourceStatus:
+    """Normalize FIRST EPSS enrichment into shared source health."""
+    if cve.epss is not None:
+        return SourceStatus(name="epss", status=FetchStatus.OK, count=1)
+
+    health = cve.epss_source
+    if health.status.value == "ok":
+        return SourceStatus(name="epss", status=FetchStatus.EMPTY)
+    return SourceStatus(
+        name="epss",
+        status=(
+            FetchStatus.RATE_LIMITED
+            if health.category == "rate_limited"
+            else FetchStatus.ERROR
+        ),
+        category=health.category or "unknown",
+        retryable=health.retryable,
+    )
+
+
+def _cve_sarif_dict(
+    cve: CVEInfo,
+    *,
+    exploit_count: int | None,
+    discovery_complete: bool | None = None,
+    degraded_sources: list[str] | None = None,
+) -> dict[str, object]:
     """Map a :class:`CVEInfo` to the CVE-shaped dict the SARIF renderer expects."""
     cvss = cve.cvss
     cvss_block: dict[str, object] | None = (
@@ -284,6 +375,8 @@ def _cve_sarif_dict(cve: CVEInfo, *, exploit_count: int | None) -> dict[str, obj
         "epss": cve.epss,
         "kev_status": cve.kev_status,
         "exploit_count": exploit_count,
+        "discovery_complete": discovery_complete,
+        "degraded_sources": degraded_sources or [],
         "cwes": cve.cwes,
     }
 
@@ -332,17 +425,48 @@ def _read_cve_ids_from_stdin() -> list[str]:
     ]
 
 
+_NON_EXPLOIT_SOURCE_NAMES = frozenset(
+    {
+        "cisa_kev",
+        "epss",
+        "vulhub",
+        "hackthebox",
+        "hackerone",
+        "pentesterland",
+        "bugbounty_hunting",
+    }
+)
+
+
+def _bulk_entry_health(entry: Any) -> tuple[bool, list[str], bool]:
+    """Return overall completeness, degraded names, and exploit incompleteness."""
+    degraded = [
+        source
+        for source in entry.sources
+        if isinstance(source, dict)
+        and source.get("status")
+        in {FetchStatus.ERROR.value, FetchStatus.RATE_LIMITED.value}
+    ]
+    names = [str(source.get("source") or "unknown") for source in degraded]
+    exploit_incomplete = any(name not in _NON_EXPLOIT_SOURCE_NAMES for name in names)
+    return not degraded, names, exploit_incomplete
+
+
 def _bulk_cve_row(cve_id: str, entry: Any) -> dict[str, object]:
     """Flatten a bulk :class:`ReportEntry` into a summary row (CSV/MD/JSON)."""
     cve = entry.cve_info
     cvss = cve.cvss
+    complete, degraded_sources, exploit_incomplete = _bulk_entry_health(entry)
     return {
         "cve_id": cve_id,
         "severity": cvss.severity.value if cvss is not None else "UNKNOWN",
         "base_score": cvss.base_score if cvss is not None else None,
         "epss": cve.epss,
         "kev_status": cve.kev_status,
-        "exploit_count": len(entry.exploits),
+        "exploit_count": None if exploit_incomplete else len(entry.exploits),
+        "sources": list(entry.sources),
+        "complete": complete,
+        "degraded_sources": degraded_sources,
         "vendor": cve.vendor,
         "product": cve.product,
         "description": cve.description,
@@ -374,7 +498,7 @@ def _parse_fail_on(spec: str) -> Callable[[CVEInfo], bool]:
     policy = spec.strip().lower()
 
     if policy == "kev":
-        return lambda cve: bool(cve.kev_status)
+        return lambda cve: cve.kev_status is True
 
     if policy in ("critical", "high"):
         floor = _SEVERITY_ORDER["CRITICAL" if policy == "critical" else "HIGH"]
@@ -403,6 +527,24 @@ def _fail_on_hits(report: Any, predicate: Callable[[CVEInfo], bool]) -> list[str
         for cve_id, entry in report.entries.items()
         if predicate(entry.cve_info)
     )
+
+
+def _unevaluable_policy_entries(report: Any, spec: str | None) -> list[str]:
+    """Return CVEs whose unknown enrichment makes a CI gate unsafe to pass."""
+    policy = (spec or "").strip().lower()
+    if policy == "kev":
+        return sorted(
+            cve_id
+            for cve_id, entry in report.entries.items()
+            if entry.cve_info.kev_status is None
+        )
+    if _FAIL_ON_EPSS_RE.match(policy):
+        return sorted(
+            cve_id
+            for cve_id, entry in report.entries.items()
+            if entry.cve_info.epss is None
+        )
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -486,19 +628,19 @@ def _render_diff(diff: SnapshotDiff, fmt: OutputFormat, *, label: str) -> None:
     for rec in diff.added:
         table.add_row(
             "[green1]added[/green1]", rec.cve_id, rec.severity or "-",
-            _fmt_epss(rec.epss), "yes" if rec.kev_status else "no", "",
+            _fmt_epss(rec.epss), _fmt_kev(rec.kev_status), "",
         )
     for change in diff.changed:
         cur = change.current
         table.add_row(
             "[yellow]changed[/yellow]", cur.cve_id, cur.severity or "-",
-            _fmt_epss(cur.epss), "yes" if cur.kev_status else "no",
+            _fmt_epss(cur.epss), _fmt_kev(cur.kev_status),
             ", ".join(r.value for r in change.reasons),
         )
     for rec in diff.removed:
         table.add_row(
             "[red3]removed[/red3]", rec.cve_id, rec.severity or "-",
-            _fmt_epss(rec.epss), "yes" if rec.kev_status else "no", "",
+            _fmt_epss(rec.epss), _fmt_kev(rec.kev_status), "",
         )
     console.print(table)
     rprint(f"\n[dim]Summary: {diff.summary()}[/dim]")
@@ -523,16 +665,23 @@ def _fmt_epss(value: float | None) -> str:
     return text
 
 
+def _fmt_kev(value: bool | None) -> str:
+    """Render a KEV verdict without turning an unavailable feed into ``no``."""
+    if value is True:
+        return "yes"
+    if value is False:
+        return "no"
+    return "unknown"
+
+
 def _compute_diff(
     command: str, params: object, models: object
 ) -> SnapshotDiff:
     """Diff a query's *current* result set against its previous snapshot.
 
-    Implements the WATCH-DIFF flow using only the snapshot engine's public API:
-    load the prior snapshot for this query key, persist *models* as the new
-    baseline, reload it as normalized records, and diff the two. Capturing the
-    previous snapshot *before* the save is what makes the reload equal the
-    current set. Pure local computation — no network.
+    The snapshot engine serializes the complete update for identical query keys
+    so concurrent processes cannot overwrite or diff against a stale baseline.
+    Pure local computation — no network.
 
     Args:
         command: The originating command (``"latest"`` / ``"discover"``).
@@ -540,11 +689,8 @@ def _compute_diff(
         models: The current result set (models the snapshot store understands).
     """
     key = make_query_key(command, params if isinstance(params, Mapping) else {})
-    previous = load_snapshot(key)
     persisted: Iterable[Any] = models if isinstance(models, Iterable) else []
-    save_snapshot(key, persisted)
-    current = load_snapshot(key) or []
-    return diff_snapshots(previous, current)
+    return update_snapshot_and_diff(key, persisted)
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +719,7 @@ def _notify_item_from_cve(cve: CVEInfo) -> dict[str, object]:
         "id": cve.id,
         "severity": cvss.severity.value if cvss is not None else "UNKNOWN",
         "epss": cve.epss,
-        "kev": bool(cve.kev_status),
+        "kev": cve.kev_status,
         "url": f"{_NVD_DETAIL_URL}{cve.id}",
     }
 
@@ -584,7 +730,7 @@ def _notify_item_from_record(record: SnapshotRecord) -> dict[str, object]:
         "id": record.cve_id,
         "severity": record.severity or "UNKNOWN",
         "epss": record.epss,
-        "kev": bool(record.kev_status),
+        "kev": record.kev_status,
         "url": f"{_NVD_DETAIL_URL}{record.cve_id}",
     }
 
@@ -594,7 +740,7 @@ def _notable_cve_items(cves: Iterable[CVEInfo]) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for cve in cves:
         severity = cve.cvss.severity.value if cve.cvss is not None else None
-        if severity in ("CRITICAL", "HIGH") or cve.kev_status:
+        if severity in ("CRITICAL", "HIGH") or cve.kev_status is True:
             items.append(_notify_item_from_cve(cve))
     return items
 
@@ -717,17 +863,30 @@ def _lookup_json(cve: str, *, language: str | None, limit: int) -> None:
             _emit_json_error(exc, category="upstream_error")
             raise typer.Exit(ExitCode.UPSTREAM_ERROR) from exc
 
-        github_pocs = exploit_svc.find_github_pocs(cve)
+        github_result = exploit_svc.find_github_pocs_with_status(cve)
+        github_pocs = github_result.exploits
         if language:
             github_pocs = exploit_svc.filter_by_language(github_pocs, language)
-        db_exploits = exploit_svc.find_db_exploits(cve)
-        labs = lab_svc.find_labs(cve)
+        db_result = exploit_svc.find_db_exploits_with_status(cve)
+        lab_result = lab_svc.find_labs_with_status(cve)
+        db_exploits = db_result.exploits
+        labs = lab_result.labs
+
+    statuses = [
+        _epss_source_status(cve_info),
+        _kev_source_status(cve_info),
+        *github_result.sources,
+        *db_result.sources,
+        *lab_result.sources,
+    ]
 
     view = {
         "cve": cve_info.model_dump(mode="json"),
         "github_pocs": [ex.model_dump(mode="json") for ex in github_pocs[:limit]],
         "db_exploits": [ex.model_dump(mode="json") for ex in db_exploits],
         "labs": [lab.model_dump(mode="json") for lab in labs],
+        "sources": _source_status_payload(statuses),
+        "complete": _source_status_complete(statuses),
     }
     render(view, OutputFormat.JSON, console=console)
 
@@ -799,7 +958,7 @@ def lookup(
                 rprint("\n[red3]No description found[/red3]")
 
             # Ransomware usage (only for KEV)
-            if cve_info.kev_status and cve_info.ransomware_usage:
+            if cve_info.kev_status is True and cve_info.ransomware_usage:
                 usage = (
                     f"[red3]{cve_info.ransomware_usage}[/red3]"
                     if cve_info.ransomware_usage == "Known"
@@ -825,20 +984,26 @@ def lookup(
             transient=True,
         ) as progress:
             progress.add_task("[bright_blue]Searching GitHub PoCs...[/bright_blue]", total=None)
-            github_pocs = exploit_svc.find_github_pocs(cve)
+            github_result = exploit_svc.find_github_pocs_with_status(cve)
+
+        github_pocs = github_result.exploits
+        github_complete = _source_status_complete(github_result.sources)
 
         if github_pocs:
             if language:
                 github_pocs = exploit_svc.filter_by_language(github_pocs, language)
-                if not github_pocs:
+                if not github_pocs and github_complete:
                     rprint(f"\n[red3]No PoCs found in {language}[/red3]")
-                    raise typer.Exit(0)
 
-            rprint(f"\n[bold]GitHub PoCs ({len(github_pocs)} found)[/bold]")
-            shown = github_pocs[:limit]
-            rprint(format_exploit_table(shown))
+            if github_pocs:
+                rprint(f"\n[bold]GitHub PoCs ({len(github_pocs)} found)[/bold]")
+                shown = github_pocs[:limit]
+                rprint(format_exploit_table(shown))
         else:
-            rprint("\n[red3]No GitHub PoCs found[/red3]")
+            if github_complete:
+                rprint("\n[red3]No GitHub PoCs found[/red3]")
+        if not github_complete:
+            rprint(f"\n[yellow]{_incomplete_source_message('GitHub PoC', github_result.sources)}[/yellow]")
 
         # Search DB exploits
         with Progress(
@@ -847,7 +1012,10 @@ def lookup(
             transient=True,
         ) as progress:
             progress.add_task("[bright_blue]Searching exploit databases...[/bright_blue]", total=None)
-            db_exploits = exploit_svc.find_db_exploits(cve)
+            db_result = exploit_svc.find_db_exploits_with_status(cve)
+
+        db_exploits = db_result.exploits
+        db_complete = _source_status_complete(db_result.sources)
 
         if db_exploits:
             rprint("\n[bold]Exploits from Other Sources[/bold]")
@@ -862,7 +1030,10 @@ def lookup(
                 else:
                     rprint(f"\n[magenta3]{ex.source.value}:[/magenta3] {ex.url}")
         else:
-            rprint("\n[red3]No exploits found in DB sources[/red3]")
+            if db_complete:
+                rprint("\n[red3]No exploits found in DB sources[/red3]")
+        if not db_complete:
+            rprint(f"\n[yellow]{_incomplete_source_message('Exploit database', db_result.sources)}[/yellow]")
 
         # Search labs
         with Progress(
@@ -871,7 +1042,10 @@ def lookup(
             transient=True,
         ) as progress:
             progress.add_task("[bright_blue]Searching labs...[/bright_blue]", total=None)
-            labs = lab_svc.find_labs(cve)
+            lab_result = lab_svc.find_labs_with_status(cve)
+
+        labs = lab_result.labs
+        labs_complete = _source_status_complete(lab_result.sources)
 
         if labs:
             rprint(f"\n[bold]Lab Environments ({len(labs)} found)[/bold]")
@@ -882,7 +1056,10 @@ def lookup(
                 else:
                     rprint(f"\n[bold]{lab.platform.value}[/bold]: {lab.name} -> {lab.url}")
         else:
-            rprint("\n[red3]No lab environments found[/red3]")
+            if labs_complete:
+                rprint("\n[red3]No lab environments found[/red3]")
+        if not labs_complete:
+            rprint(f"\n[yellow]{_incomplete_source_message('Lab', lab_result.sources)}[/yellow]")
 
 
 @app.command()
@@ -893,7 +1070,6 @@ def bulk(
         typer.Argument(help="File with CVE IDs (one per line), or '-' to read from stdin"),
     ],
     output: Annotated[Path, typer.Option("--output", "-o", help="Output directory for reports")] = Path("."),
-    threads: Annotated[int, typer.Option("--threads", "-t", help="Number of concurrent workers", min=1)] = 10,
     output_format: Annotated[
         OutputFormat | None,
         typer.Option("--format", "-f", help="Stdout summary format: table (default), json, csv, sarif"),
@@ -957,6 +1133,9 @@ def bulk(
             raise
         except OfflineError as exc:
             raise _offline_exit(exc, fmt=fmt) from exc
+        except HTTPError as exc:
+            _emit_cli_error(exc, fmt=fmt, category="upstream_error")
+            raise typer.Exit(ExitCode.UPSTREAM_ERROR) from exc
         except Exception as exc:
             _emit_cli_error(exc, fmt=fmt, category="unknown")
             raise typer.Exit(ExitCode.ERROR) from exc
@@ -971,6 +1150,15 @@ def bulk(
             else:
                 render([], fmt, console=console)
             raise typer.Exit(ExitCode.NO_RESULTS)
+
+        unevaluable = _unevaluable_policy_entries(report, fail_on)
+        if unevaluable:
+            policy_error = HTTPError(
+                f"--fail-on '{fail_on}' cannot be evaluated because enrichment is "
+                f"unknown for: {', '.join(unevaluable)}"
+            )
+            _emit_cli_error(policy_error, fmt=fmt, category="upstream_error")
+            raise typer.Exit(ExitCode.UPSTREAM_ERROR)
 
         # --fail-on evaluation (shared by every output format). A match is a
         # distinct POLICY_FAIL (6), not a generic ERROR (1), so CI can tell a
@@ -1020,16 +1208,24 @@ def _bulk_machine_output(report: Any, fmt: OutputFormat) -> None:
     """Emit a clean stdout summary of a bulk report (json / csv / sarif)."""
     rows = [_bulk_cve_row(cve_id, entry) for cve_id, entry in report.entries.items()]
     if fmt is OutputFormat.SARIF:
-        sarif_cves = [
-            _cve_sarif_dict(entry.cve_info, exploit_count=len(entry.exploits))
-            for entry in report.entries.values()
-        ]
+        sarif_cves = []
+        for entry in report.entries.values():
+            complete, degraded_sources, exploit_incomplete = _bulk_entry_health(entry)
+            sarif_cves.append(
+                _cve_sarif_dict(
+                    entry.cve_info,
+                    exploit_count=(None if exploit_incomplete else len(entry.exploits)),
+                    discovery_complete=complete,
+                    degraded_sources=degraded_sources,
+                )
+            )
         render(sarif_cves, fmt, console=console)
         return
     if fmt is OutputFormat.JSON:
         report_data = {
             "generated_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z",
             "total": len(rows),
+            "complete": all(bool(row["complete"]) for row in rows),
             "cves": rows,
         }
         render(report_data, fmt, console=console)
@@ -1063,24 +1259,56 @@ def labs(
             raise typer.Exit(ExitCode.INVALID_INPUT) from exc
 
         try:
-            results = service.find_labs(cve)
+            result = service.find_labs_with_status(cve)
         except OfflineError as exc:
             raise _offline_exit(exc, fmt=fmt) from exc
         except HTTPError as exc:
             _emit_cli_error(exc, fmt=fmt, category="upstream_error")
             raise typer.Exit(ExitCode.UPSTREAM_ERROR) from exc
 
+    results = result.labs
+    source_rows = _source_status_payload(result.sources)
+    complete = _source_status_complete(result.sources)
+
     if not results:
+        if not complete:
+            message = _incomplete_source_message("Lab", result.sources)
+            if fmt is OutputFormat.JSON:
+                render(
+                    {"cve": cve, "labs": [], "sources": source_rows, "complete": False},
+                    fmt,
+                    console=console,
+                )
+            elif fmt is OutputFormat.TABLE:
+                rprint(f"[yellow]{message}[/yellow]")
+            else:
+                render([], fmt, console=console)
+                err_console.print(f"[yellow]{message}[/yellow]")
+            raise typer.Exit(ExitCode.UPSTREAM_ERROR)
         if fmt is OutputFormat.TABLE:
             rprint(f"[red3]No labs found for {cve}[/red3]")
         else:
-            render({"cve": cve, "labs": []} if fmt is OutputFormat.JSON else [], fmt, console=console)
+            render(
+                {"cve": cve, "labs": [], "sources": source_rows, "complete": True}
+                if fmt is OutputFormat.JSON
+                else [],
+                fmt,
+                console=console,
+            )
         raise typer.Exit(ExitCode.NO_RESULTS)
 
     if fmt is not OutputFormat.TABLE:
         rows = [lab.model_dump(mode="json") for lab in results]
-        view = {"cve": cve, "labs": rows} if fmt is OutputFormat.JSON else rows
+        view = (
+            {"cve": cve, "labs": rows, "sources": source_rows, "complete": complete}
+            if fmt is OutputFormat.JSON
+            else rows
+        )
         render(view, fmt, console=console, title=f"Lab Environments for {cve}")
+        if not complete:
+            err_console.print(
+                f"[yellow]{_incomplete_source_message('Lab', result.sources)}[/yellow]"
+            )
         return
 
     if not is_quiet:
@@ -1091,6 +1319,8 @@ def labs(
             rprint(lab.setup_instructions)
         else:
             rprint(f"[bright_cyan]{lab.platform.value}[/bright_cyan]: {lab.name} -> {lab.url}")
+    if not complete:
+        rprint(f"[yellow]{_incomplete_source_message('Lab', result.sources)}[/yellow]")
 
 
 @app.command()
@@ -1118,19 +1348,39 @@ def bugbounty(
             raise typer.Exit(ExitCode.INVALID_INPUT) from exc
 
         try:
-            results = service.find_reports(cve)
+            result = service.find_reports_with_status(cve)
         except OfflineError as exc:
             raise _offline_exit(exc, fmt=fmt) from exc
         except HTTPError as exc:
             _emit_cli_error(exc, fmt=fmt, category="upstream_error")
             raise typer.Exit(ExitCode.UPSTREAM_ERROR) from exc
 
+    results = result.reports
+    source_rows = _source_status_payload(result.sources)
+    complete = _source_status_complete(result.sources)
+
     if not results:
+        if not complete:
+            message = _incomplete_source_message("Bug bounty", result.sources)
+            if fmt is OutputFormat.JSON:
+                render(
+                    {"cve": cve, "reports": [], "sources": source_rows, "complete": False},
+                    fmt,
+                    console=console,
+                )
+            elif fmt is OutputFormat.TABLE:
+                rprint(f"[yellow]{message}[/yellow]")
+            else:
+                render([], fmt, console=console)
+                err_console.print(f"[yellow]{message}[/yellow]")
+            raise typer.Exit(ExitCode.UPSTREAM_ERROR)
         if fmt is OutputFormat.TABLE:
             rprint(f"[red3]No bug bounty reports found for {cve}[/red3]")
         else:
             render(
-                {"cve": cve, "reports": []} if fmt is OutputFormat.JSON else [],
+                {"cve": cve, "reports": [], "sources": source_rows, "complete": True}
+                if fmt is OutputFormat.JSON
+                else [],
                 fmt,
                 console=console,
             )
@@ -1138,13 +1388,25 @@ def bugbounty(
 
     if fmt is not OutputFormat.TABLE:
         rows = [r.model_dump(mode="json") for r in results]
-        view = {"cve": cve, "reports": rows} if fmt is OutputFormat.JSON else rows
+        view = (
+            {"cve": cve, "reports": rows, "sources": source_rows, "complete": complete}
+            if fmt is OutputFormat.JSON
+            else rows
+        )
         render(view, fmt, console=console, title=f"Bug Bounty Reports for {cve}")
+        if not complete:
+            err_console.print(
+                f"[yellow]{_incomplete_source_message('Bug bounty', result.sources)}[/yellow]"
+            )
         return
 
     if not is_quiet:
         rprint(f"\n[bold]Bug Bounty Reports for {cve}[/bold]")
     rprint(format_bb_table(results))
+    if not complete:
+        rprint(
+            f"[yellow]{_incomplete_source_message('Bug bounty', result.sources)}[/yellow]"
+        )
 
 
 @app.command()
@@ -1376,6 +1638,7 @@ def latest(
 ) -> None:
     """Find recently published CVEs with exploit intelligence."""
     fmt, is_quiet = _resolve_output(ctx, output_format, quiet)
+    output_path = _prepare_output_file(output, fmt=fmt)
 
     # Parse date arguments
     parsed_from: date | None = None
@@ -1422,7 +1685,7 @@ def latest(
             with progress_cm as progress:
                 if progress is not None:
                     progress.add_task("[bright_blue]Fetching recent CVEs from NVD...[/bright_blue]", total=None)
-                results = service.find_recent_cves(
+                recent_result = service.find_recent_cves_with_stats(
                     since=since,
                     from_date=parsed_from,
                     to_date=parsed_to,
@@ -1433,6 +1696,8 @@ def latest(
                     sort=sort,
                     limit=limit,
                 )
+                results = recent_result.results
+                filter_stats = recent_result.filter_stats
         except ValueError as exc:
             rprint(f"[red3]Error: {exc}[/red3]")
             raise typer.Exit(ExitCode.INVALID_INPUT) from exc
@@ -1442,14 +1707,51 @@ def latest(
             rprint(f"[red3]Error fetching recent CVEs: {exc}[/red3]")
             raise typer.Exit(ExitCode.UPSTREAM_ERROR) from exc
 
+    recent_sources = filter_stats.get("sources")
+    degraded_recent_sources = (
+        [
+            source
+            for source in recent_sources
+            if isinstance(source, dict)
+            and source.get("status")
+            in {FetchStatus.ERROR.value, FetchStatus.RATE_LIMITED.value}
+        ]
+        if isinstance(recent_sources, list)
+        else []
+    )
+    if diff and filter_stats.get("complete") is not True:
+        partial_error = HTTPError(
+            "Recent CVE discovery is incomplete; refusing --diff so the snapshot baseline is unchanged"
+        )
+        if fmt is OutputFormat.JSON:
+            _emit_json_error(partial_error, category="network_error")
+        else:
+            rprint(f"[red3]{partial_error}[/red3]")
+        raise typer.Exit(ExitCode.UPSTREAM_ERROR)
+
     # An empty result set is only a dead end for a normal run. Under ``--diff`` an
     # empty *current* against a non-empty baseline is a real delta (everything was
     # removed), so fall through and let the diff engine report it.
     if not results and not diff:
         if fmt is OutputFormat.TABLE:
-            rprint("[yellow]No CVEs found matching the specified criteria.[/yellow]")
+            if degraded_recent_sources:
+                names = ", ".join(
+                    f"{source.get('source', 'unknown')} "
+                    f"({source.get('status', 'error')})"
+                    for source in degraded_recent_sources
+                )
+                rprint(
+                    "[yellow]Recent CVE discovery incomplete; unavailable sources: "
+                    f"{names}. No authoritative empty result is available.[/yellow]"
+                )
+            else:
+                rprint("[yellow]No CVEs found matching the specified criteria.[/yellow]")
         elif fmt is OutputFormat.JSON:
-            render({"total": 0, "cves": []}, fmt, console=console)
+            render(
+                {"total": 0, "cves": [], "filter_stats": filter_stats},
+                fmt,
+                console=console,
+            )
         else:  # csv / md / sarif -> a well-formed empty document
             render([], fmt, console=console)
         # Zero results is zero notable CVEs: --notify is a documented skip (a
@@ -1457,7 +1759,11 @@ def latest(
         _run_notify(
             notify, source="latest", label="Recent CVEs", query={}, items=[], is_quiet=is_quiet
         )
-        raise typer.Exit(ExitCode.NO_RESULTS)
+        raise typer.Exit(
+            ExitCode.UPSTREAM_ERROR
+            if degraded_recent_sources
+            else ExitCode.NO_RESULTS
+        )
 
     # Build the structured view model once (shared by JSON stdout + --output file).
     cve_rows: list[dict[str, object]] = [
@@ -1492,25 +1798,25 @@ def latest(
         "query": query_meta,
         "total": len(results),
         "cves": cve_rows,
+        "filter_stats": filter_stats,
     }
 
     def _write_report_file() -> None:
         """Persist ``report_data`` to ``--output`` (unchanged JSON contract)."""
-        if not output:
+        if output_path is None:
             return
-        try:
-            _safe_path(output)
-        except ValueError as exc:
-            rprint(f"[red3]Unsafe output path: {exc}[/red3]")
-            raise typer.Exit(ExitCode.INVALID_INPUT) from exc
-        out_path = Path(output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
             _output_payload(
                 fmt,
                 report_data=report_data,
                 sarif_rows=[
-                    _cve_sarif_dict(r.cve_info, exploit_count=len(r.poc_sources))
+                    _cve_sarif_dict(
+                        r.cve_info,
+                        exploit_count=(
+                            None if r.has_poc is None else len(r.poc_sources)
+                        ),
+                    )
                     for r in results
                 ],
                 tabular_rows=cve_rows,
@@ -1520,7 +1826,7 @@ def latest(
         )
         # Keep the confirmation out of machine-readable streams.
         if fmt is OutputFormat.TABLE and not is_quiet:
-            rprint(f"\n[green1]Report saved to {out_path}[/green1]")
+            rprint(f"\n[green1]Report saved to {output_path}[/green1]")
 
     # --diff: render only the delta vs. the previous identical run, then persist
     # the current result set as the new baseline. Respects --format.
@@ -1544,9 +1850,28 @@ def latest(
         rprint(f"\n[bold]Found {len(results)} recent CVE(s)[/bold]")
         rprint(format_recent_cves_table(results))
 
+        poc_check = filter_stats.get("poc_check")
+        unknown_poc_checks = (
+            int(poc_check.get("unknown", 0)) if isinstance(poc_check, dict) else 0
+        )
+        if unknown_poc_checks:
+            rprint(
+                f"[yellow]PoC search incomplete for {unknown_poc_checks} CVE(s); "
+                "Unknown is not an authoritative No.[/yellow]"
+            )
+        if degraded_recent_sources:
+            names = ", ".join(
+                f"{source.get('source', 'unknown')} ({source.get('status', 'error')})"
+                for source in degraded_recent_sources
+            )
+            rprint(
+                "[yellow]Recent CVE discovery incomplete; unavailable sources: "
+                f"{names}.[/yellow]"
+            )
+
         # Summary
         poc_count = sum(1 for r in results if r.has_poc)
-        kev_count = sum(1 for r in results if r.cve_info.kev_status)
+        kev_count = sum(1 for r in results if r.cve_info.kev_status is True)
         critical_high = sum(
             1 for r in results
             if r.cve_info.cvss and r.cve_info.cvss.severity.value in ("CRITICAL", "HIGH")
@@ -1557,7 +1882,11 @@ def latest(
         )
     elif fmt is OutputFormat.SARIF:
         sarif_cves = [
-            _cve_sarif_dict(r.cve_info, exploit_count=len(r.poc_sources)) for r in results
+            _cve_sarif_dict(
+                r.cve_info,
+                exploit_count=None if r.has_poc is None else len(r.poc_sources),
+            )
+            for r in results
         ]
         render(sarif_cves, fmt, console=console)
     elif fmt is OutputFormat.JSON:
@@ -1623,6 +1952,7 @@ def discover(
     - Not enough data: CVE has insufficient product/version information
     """
     fmt, is_quiet = _resolve_output(ctx, output_format, quiet)
+    output_path = _prepare_output_file(output, fmt=fmt)
 
     # Suppress the stdout spinner in machine-readable / quiet modes.
     show_progress = fmt is OutputFormat.TABLE and not is_quiet
@@ -1697,14 +2027,8 @@ def discover(
 
     def _write_output_file() -> None:
         """Persist ``report_data`` to ``--output`` (unchanged JSON contract)."""
-        if not output:
+        if output_path is None:
             return
-        try:
-            _safe_path(output)
-        except ValueError as exc:
-            rprint(f"[red3]Unsafe output path: {exc}[/red3]")
-            raise typer.Exit(ExitCode.INVALID_INPUT) from exc
-        output_path = Path(output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
             _output_payload(
@@ -1900,12 +2224,7 @@ def package(
     # Validate the destination up front. Checking it after rendering would leave
     # a complete JSON/SARIF document on stdout and *then* fail, so a consumer
     # sees a successful-looking stream from a run that exited non-zero.
-    if output:
-        try:
-            _safe_path(output)
-        except ValueError as exc:
-            _emit_cli_error(exc, fmt=fmt, category="invalid_input")
-            raise typer.Exit(ExitCode.INVALID_INPUT) from exc
+    output_path = _prepare_output_file(output, fmt=fmt)
 
     show_progress = fmt is OutputFormat.TABLE and not is_quiet
     progress_cm: Progress | nullcontext[None] = (
@@ -1970,9 +2289,8 @@ def package(
 
     def _write_output_file() -> None:
         """Persist ``report_data`` to ``--output`` (path validated up front)."""
-        if not output:
+        if output_path is None:
             return
-        output_path = Path(output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
             _output_payload(
@@ -2060,7 +2378,13 @@ def package(
                 f"[{style}]{vuln.severity.value}[/{style}]",
                 f"{vuln.cvss_score:.1f}" if vuln.cvss_score is not None else "-",
                 _fmt_epss(vuln.epss),
-                "[red3]yes[/red3]" if vuln.kev_status else "",
+                (
+                    "[red3]yes[/red3]"
+                    if vuln.kev_status is True
+                    else ""
+                    if vuln.kev_status is False
+                    else "[yellow]unknown[/yellow]"
+                ),
                 vuln.cve_ids[0] if vuln.cve_ids else vuln.id,
                 ", ".join(vuln.fixed_versions) or "[yellow]none published[/yellow]",
             )

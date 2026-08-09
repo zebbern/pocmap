@@ -13,7 +13,8 @@ from pocmap.mcp.server import _svc
     name="lookup_cve",
     description=(
         "Look up detailed information about a CVE (Common Vulnerabilities and Exposures) identifier. "
-        "Returns the CVE description, CVSS scores, EPSS probability, KEV status, CWE identifiers, "
+        "Returns the CVE description, CVSS scores, EPSS probability with source health, "
+        "nullable KEV status with source health, CWE identifiers, "
         "affected vendor/product, publication date, and reference links. "
         "Use this tool when the user provides a CVE ID and wants to understand what the vulnerability is about. "
         "The CVE ID must be in the format CVE-YYYY-NNNN+ (e.g. CVE-2021-44228). "
@@ -29,8 +30,11 @@ def lookup_cve(cve_id: str) -> dict[str, Any]:
     Returns:
         JSON string with structured CVE information including id (the CVE
         identifier), description, cvss (score, severity, version,
-        vector_string), epss_score, kev_status, cwes, references, vendor,
-        product, publication_date, and state.
+        vector_string), epss_score, epss_source, kev_status, kev_source, cwes, references,
+        vendor, product, publication_date, and state. A null kev_status means
+        the CISA KEV check was unavailable, not that the CVE is absent;
+        epss_source distinguishes a healthy no-score result from an unavailable
+        FIRST source.
     """
     try:
         data = _svc.lookup_cve(cve_id)
@@ -104,7 +108,9 @@ def get_epss_score(cve_id: str) -> dict[str, Any]:
         "The KEV catalog contains vulnerabilities that have been actively exploited in the wild. "
         "CVEs in the KEV catalog are mandated for patching by US federal agencies within specific timeframes. "
         "Use this tool to determine if a vulnerability is being actively exploited - KEV entries "
-        "should be prioritized for immediate remediation regardless of CVSS score."
+        "should be prioritized for immediate remediation regardless of CVSS score. Returns nullable "
+        "kev_status/in_kev_catalog plus available and source health; null means the catalogue check "
+        "was unavailable and must not be treated as a negative."
     ),
 )
 def check_kev_status(cve_id: str) -> dict[str, Any]:
@@ -114,24 +120,30 @@ def check_kev_status(cve_id: str) -> dict[str, Any]:
         cve_id: The CVE identifier
 
     Returns:
-        JSON string with cve_id, kev_status (bool), description of what
-        KEV means, and recommended action based on the result.
+        Dict with cve_id, nullable kev_status, source health, description of
+        what KEV means, and recommended action based on the result.
     """
     try:
-        is_kev = _svc.check_kev(cve_id)
+        kev_result = _svc.check_kev(cve_id)
+        is_kev = kev_result["kev_status"]
+        available = is_kev is not None
         cve_clean = cve_id.upper().strip()
         return _ok({
             "cve_id": cve_clean,
             "kev_status": is_kev,
             "in_kev_catalog": is_kev,
+            "available": available,
+            "source": kev_result["source"],
             "description": (
                 "CISA Known Exploited Vulnerabilities (KEV) catalog lists "
                 "vulnerabilities that have been actively exploited in the wild."
             ),
             "recommendation": (
                 "PRIORITIZE FOR IMMEDIATE PATCHING - this CVE is actively exploited."
-                if is_kev else
+                if is_kev is True else
                 "Not in KEV catalog - prioritize based on CVSS and EPSS scores."
+                if is_kev is False else
+                "CISA KEV status is unavailable; do not treat this as a negative result. Retry the lookup."
             ),
         })
     except Exception as e:

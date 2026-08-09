@@ -103,7 +103,6 @@ Process multiple CVEs from a file (one ID per line); writes JSON and HTML report
 | Flag | Description |
 |------|-------------|
 | `-o`, `--output <dir>` | Output directory for reports (default `.`) |
-| `-t`, `--threads <n>` | Concurrent workers (default 10) |
 | `-f`, `--format <table\|json\|csv\|sarif>` | Output format (`table` writes JSON+HTML files; machine formats emit stdout) |
 | `--fail-on <critical\|high\|kev\|epss>=N>` | CI gate: exit `6` (POLICY_FAIL) if any CVE matches |
 

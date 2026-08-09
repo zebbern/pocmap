@@ -13,7 +13,7 @@ def build_cve_triage(
     *,
     severity: str | None = None,
     epss_score: float | None = None,
-    kev_status: bool = False,
+    kev_status: bool | None = None,
     has_poc: bool | None = None,
     exploit_count: int | None = None,
     lab_count: int | None = None,
@@ -50,8 +50,11 @@ def build_cve_triage(
         reasons.append(f"CVSS severity {sev}")
 
     poc_present = has_poc
-    if poc_present is None and exploit_count is not None:
-        poc_present = exploit_count > 0
+    # A positive returned count proves presence. A zero count does not prove
+    # absence when a source was unavailable or the caller intentionally
+    # omitted/filtered results, so preserve an explicitly unknown state.
+    if poc_present is None and exploit_count is not None and exploit_count > 0:
+        poc_present = True
 
     if poc_present is True:
         reasons.append("Public PoC / exploit material available")

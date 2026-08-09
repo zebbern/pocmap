@@ -24,17 +24,22 @@ on:
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build:
     name: mkdocs build --strict
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - name: Set up Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
           cache: pip
@@ -44,39 +49,29 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[server,docs]"
 
-      - name: Regenerate MCP reference pages
-        run: python scripts/generate_mcp_docs.py
+      - name: Check generated MCP reference pages
+        run: python scripts/generate_mcp_docs.py --check
 
       - name: Build site (strict)
         run: mkdocs build --strict
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/
 
   deploy:
     name: Deploy GitHub Pages
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Configure Git Credentials
-        run: |
-          git config user.name github-actions[bot]
-          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-
-      - name: Install docs + server extras
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[server,docs]"
-
-      - name: Regenerate MCP reference pages
-        run: python scripts/generate_mcp_docs.py
-
-      - name: Deploy with mkdocs gh-deploy
-        # Requires GitHub Pages enabled for this repo (Settings → Pages →
-        # Deploy from branch ``gh-pages``, or allow Actions to create it).
-        run: mkdocs gh-deploy --force --strict
+      - name: Deploy GitHub Pages artifact
+        id: deployment
+        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0

@@ -12,7 +12,6 @@ NVD_API_KEY=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 POCMAP_HTTP_TIMEOUT=30
 POCMAP_MAX_RETRIES=3
 POCMAP_BACKOFF_FACTOR=1.5
-POCMAP_THREAD_POOL_SIZE=10
 POCMAP_LOG_LEVEL=INFO
 POCMAP_CACHE_ENABLED=true
 POCMAP_CACHE_TTL=3600
@@ -27,7 +26,7 @@ EOF
 | `POCMAP_HTTP_TIMEOUT` | 30 | HTTP request timeout in seconds |
 | `POCMAP_MAX_RETRIES` | 3 | Maximum retry attempts for failed requests |
 | `POCMAP_BACKOFF_FACTOR` | 1.5 | Exponential backoff multiplier |
-| `POCMAP_THREAD_POOL_SIZE` | 10 | Worker thread count for bulk operations |
+| `POCMAP_HTTP_TRUST_ENV` | true | Let Requests inherit process proxy, CA bundle, and `.netrc` settings. Set to `false` to opt out. This setting is read from the process environment only; project `.env` files cannot change it. |
 | `POCMAP_LOG_LEVEL` | INFO | Logging verbosity (DEBUG, INFO, WARNING, ERROR) |
 | `POCMAP_CACHE_ENABLED` | true | Enable the persistent HTTP response cache |
 | `POCMAP_CACHE_DIR` | platform user cache | Directory for cached responses (see [Caching](cli.md#caching-offline-mode)) |

@@ -1,9 +1,13 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: ["**"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -18,10 +22,12 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -32,7 +38,7 @@ jobs:
           pip install -e ".[dev,server]"
 
       - name: Lint (ruff)
-        run: ruff check src tests
+        run: ruff check src tests scripts
 
       - name: Type check (mypy --strict)
         run: mypy src
@@ -44,4 +50,124 @@ jobs:
         run: python -m pytest -q
 
       - name: Offline characterization suite
-        run: python tests/test_edge_cases.py
+        run: |
+          python tests/test_edge_cases.py
+          python tests/test_e2e.py
+          python tests/test_new_features_edge.py
+
+  package:
+    name: Build and smoke exact wheel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build packaging twine
+
+      - name: Validate package, changelog, and optional release tag
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        run: |
+          args=()
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args+=(--tag "$RELEASE_TAG")
+          fi
+          python scripts/validate_release.py "${args[@]}"
+
+      - name: Build sdist, then build the tested wheel from that sdist
+        run: |
+          python -m build --sdist
+          mapfile -t sdists < <(find dist -maxdepth 1 -name '*.tar.gz' -print)
+          test "${#sdists[@]}" -eq 1
+          python -m pip wheel --no-cache-dir --no-deps --wheel-dir dist "${sdists[0]}"
+          mapfile -t wheels < <(find dist -maxdepth 1 -name '*.whl' -print)
+          test "${#wheels[@]}" -eq 1
+          python -m twine check dist/*
+
+      - name: Validate built artifact names and embedded metadata
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        run: |
+          args=()
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args+=(--tag "$RELEASE_TAG")
+          fi
+          python scripts/validate_release.py --dist dist "${args[@]}"
+
+      - name: Install and smoke the exact wheel with MCP extra
+        run: |
+          mapfile -t wheels < <(find dist -maxdepth 1 -name '*.whl' -print)
+          test "${#wheels[@]}" -eq 1
+          wheel="${wheels[0]}"
+          python -m venv /tmp/pocmap-smoke
+          /tmp/pocmap-smoke/bin/python -m pip install --upgrade pip
+          /tmp/pocmap-smoke/bin/python -m pip install "${wheel}[server]"
+          /tmp/pocmap-smoke/bin/python -m pip check
+          /tmp/pocmap-smoke/bin/pocmap --version
+          /tmp/pocmap-smoke/bin/pocmap-mcp --help
+          /tmp/pocmap-smoke/bin/python scripts/smoke_wheel.py
+          /tmp/pocmap-smoke/bin/python scripts/validate_public_contracts.py
+          /tmp/pocmap-smoke/bin/python scripts/generate_mcp_docs.py --check
+
+      - name: Upload tested distributions
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  minimum-dependencies:
+    name: Lowest direct dependencies (${{ matrix.profile }}, Python 3.10)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: CLI base
+            extras: dev
+          - profile: MCP server
+            extras: dev,server
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.10"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+
+      - name: Install declared lower bounds
+        run: |
+          uv venv --python 3.10 .venv-min
+          uv pip install --python .venv-min/bin/python --resolution lowest-direct -e ".[${{ matrix.extras }}]"
+          uv pip check --python .venv-min/bin/python
+
+      - name: Test CLI-only lower-bound environment
+        if: matrix.profile == 'CLI base'
+        run: |
+          .venv-min/bin/python -m pytest -q \
+            --ignore-glob="tests/test_mcp*.py" \
+            --ignore=tests/test_epss_scale.py \
+            --ignore=tests/test_fetch_status.py \
+            --ignore=tests/test_ghpoc.py \
+            --ignore=tests/test_public_contracts.py \
+            --ignore=tests/test_report_exploit_trim.py \
+            -k "not mcp_tool"
+
+      - name: Test MCP lower-bound environment
+        if: matrix.profile == 'MCP server'
+        run: .venv-min/bin/python -m pytest -q

@@ -83,8 +83,20 @@ def test_well_formed_cpe_is_not_rejected(good: str) -> None:
     assert payload.get("category") != "invalid_input"
 
 
-def test_lowercase_cve_id_still_accepted() -> None:
+def test_lowercase_cve_id_still_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     """Lowercase CVE IDs are fine — normalized, not rejected."""
+    monkeypatch.setattr(
+        mcp_server._svc,
+        "check_kev",
+        lambda _cve_id: {
+            "kev_status": False,
+            "source": {
+                "status": "ok",
+                "category": "ok",
+                "retryable": False,
+            },
+        },
+    )
     payload = _call("check_kev_status", {"cve_id": "cve-2021-44228"})
     assert payload.get("category") != "invalid_input"
     assert payload.get("cve_id") == "CVE-2021-44228"

@@ -25,3 +25,9 @@ def test_exploit_counts_in_reasons() -> None:
     )
     assert any("PoC" in r for r in t["reasons"])
     assert any("lab" in r.lower() for r in t["reasons"])
+
+
+def test_unknown_poc_with_zero_returned_does_not_claim_none_found() -> None:
+    triage = build_cve_triage(has_poc=None, exploit_count=0)
+
+    assert all("No public PoC" not in reason for reason in triage["reasons"])

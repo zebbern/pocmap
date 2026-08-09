@@ -26,7 +26,7 @@ Full env table: [Configuration](configuration.md).
 
 ```bash
 pocmap lookup CVE-2021-44228
-pocmap bulk CVE-2021-44228 CVE-2024-3094 --format json
+pocmap bulk cves.txt --format json
 pocmap latest --since 7d --kev-only
 pocmap discover "Log4j" --version 2.x
 pocmap package PyPI django --version 3.2.0
@@ -42,7 +42,7 @@ Full command list: `pocmap --help`. Deeper CLI guides (`latest`, `discover`,
 Recommended: [`uv`](https://github.com/astral-sh/uv) on `PATH`, no local clone required.
 
 ```bash
-uvx --from pocmap[server] pocmap-mcp
+uvx --from 'pocmap[server]' pocmap-mcp
 
 # Or after pip install
 pocmap-mcp
@@ -81,7 +81,8 @@ Repo-root `python mcp_server.py` is a thin launcher for uninstalled clones. See 
 }
 ```
 
-Pin a release with `pocmap-mcp@X.Y.Z` as the last arg. Put `POCMAP_*` flags
+Pin a release by changing the package arg to `pocmap[server]==X.Y.Z`; keep
+`pocmap-mcp` as the last arg. Put `POCMAP_*` flags
 (e.g. `POCMAP_ALLOW_FETCH_POC_SOURCE`) in this `env` block — shell `export` does
 not reach the MCP server.
 

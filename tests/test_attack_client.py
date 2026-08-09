@@ -108,9 +108,25 @@ def test_unknown_mapping_type_degrades_rather_than_raising() -> None:
         "not-a-dict",
     ],
 )
-def test_malformed_entries_are_skipped(obj: Any) -> None:
+def test_malformed_entries_reject_the_catalogue(obj: Any) -> None:
     client = _client({"mapping_objects": [obj]})
-    assert client.coverage() == 0
+    with pytest.raises(HTTPError, match="catalogue"):
+        client.coverage()
+
+
+@pytest.mark.parametrize("payload", [None, {}, [], {"mapping_objects": []}])
+def test_empty_or_malformed_catalogue_is_not_cached_as_healthy(payload: Any) -> None:
+    http = MagicMock()
+    http.get_json.return_value = payload
+    client = ATTACKClient(http_client=http)
+
+    with pytest.raises(HTTPError, match="catalogue"):
+        client.coverage()
+
+    http.get_json.return_value = {"mapping_objects": [
+        _mapping("CVE-2021-44228", "T1190", "exploitation_technique")
+    ]}
+    assert client.coverage() == 1
 
 
 def test_feed_is_loaded_once_per_client() -> None:
@@ -177,11 +193,19 @@ def test_pinned_404_falls_back_to_discovering_the_newest_snapshot() -> None:
     assert any("attack-17.2/kev-01.15.2026/enterprise" in u for u in urls), urls
 
 
-def test_discovery_failure_degrades_to_empty_not_a_crash() -> None:
+def test_pinned_non_404_failure_propagates_without_discovery() -> None:
     http = MagicMock()
+    http.get_json.side_effect = HTTPError("500", status_code=500)
+    with pytest.raises(HTTPError, match="500"):
+        ATTACKClient(http_client=http).get_techniques("CVE-2021-44228")
+    assert http.get_json.call_count == 1
 
-    def fake_get_json(url: str, **_: Any) -> Any:
-        raise HTTPError("500", status_code=500)
 
-    http.get_json.side_effect = fake_get_json
-    assert ATTACKClient(http_client=http).get_techniques("CVE-2021-44228") == []
+def test_discovery_transport_failure_propagates() -> None:
+    http = MagicMock()
+    http.get_json.side_effect = [
+        HTTPError("404", status_code=404),
+        HTTPError("discovery failed", status_code=500),
+    ]
+    with pytest.raises(HTTPError, match="discovery failed"):
+        ATTACKClient(http_client=http).get_techniques("CVE-2021-44228")

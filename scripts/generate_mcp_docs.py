@@ -10,6 +10,7 @@ Run from the repo root (requires the ``[server]`` extra)::
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -24,7 +25,19 @@ def _md_escape(text: str) -> str:
     return text.replace("|", "\\|")
 
 
-def write_tools_page(tools: list[object]) -> None:
+def _write_or_check(path: Path, content: str, *, check: bool) -> bool:
+    """Write generated content, or report whether the checked-in file matches."""
+    if check:
+        try:
+            return path.read_text(encoding="utf-8") == content
+        except OSError:
+            return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return True
+
+
+def write_tools_page(tools: list[object], *, check: bool = False) -> bool:
     lines = [
         "# MCP tools",
         "",
@@ -65,11 +78,12 @@ def write_tools_page(tools: list[object]) -> None:
                 lines.append(f"**Annotations:** {bits}")
                 lines.append("")
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "mcp-tools.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return _write_or_check(
+        OUT / "mcp-tools.md", "\n".join(lines) + "\n", check=check
+    )
 
 
-def write_schemas_page() -> None:
+def write_schemas_page(*, check: bool = False) -> bool:
     from pocmap.models import (
         BugBountyReport,
         CPEInfo,
@@ -109,11 +123,19 @@ def write_schemas_page() -> None:
         lines.append("```")
         lines.append("")
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "schemas.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return _write_or_check(
+        OUT / "schemas.md", "\n".join(lines) + "\n", check=check
+    )
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Fail when checked-in generated pages differ from the live server/models",
+    )
+    args = parser.parse_args()
     try:
         from pocmap.mcp_server import mcp
     except ImportError as exc:
@@ -125,9 +147,22 @@ def main() -> int:
         return 1
 
     tools = anyio.run(mcp.list_tools)
-    write_tools_page(list(tools))
-    write_schemas_page()
-    print(f"Wrote {OUT / 'mcp-tools.md'} and {OUT / 'schemas.md'} ({len(tools)} tools)")
+    outputs_match = all(
+        (
+            write_tools_page(list(tools), check=args.check),
+            write_schemas_page(check=args.check),
+        )
+    )
+    if args.check and not outputs_match:
+        print(
+            "Generated MCP docs are stale; run python scripts/generate_mcp_docs.py",
+            file=sys.stderr,
+        )
+        return 1
+    action = "Checked" if args.check else "Wrote"
+    print(
+        f"{action} {OUT / 'mcp-tools.md'} and {OUT / 'schemas.md'} ({len(tools)} tools)"
+    )
     return 0
 
 

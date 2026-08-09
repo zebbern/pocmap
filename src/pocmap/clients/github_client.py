@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 from pocmap.config import (
@@ -22,7 +22,16 @@ from pocmap.config import (
     settings,
 )
 from pocmap.models import Exploit, ExploitSource
-from pocmap.utils.http import HTTPClient, HTTPError, OfflineError, RateLimitError
+from pocmap.utils.http import (
+    FetchStatus,
+    HTTPClient,
+    HTTPError,
+    OfflineError,
+    RateLimitError,
+    SourceStatus,
+    categorize_exception,
+    collect_source,
+)
 from pocmap.utils.poc_labels import classify_poc_labels, trust_score
 
 logger = logging.getLogger(__name__)
@@ -176,6 +185,22 @@ def exploits_from_reference_urls(urls: Iterable[str], cve_id: str) -> list[Explo
 DEFAULT_ENRICH_LIMIT = 10
 
 
+class GitHubSearchResult(NamedTuple):
+    """PoC results and the diagnostics produced by that exact search."""
+
+    exploits: list[Exploit]
+    detail: str
+    status: SourceStatus
+
+
+class _GitHubSearchPayload(NamedTuple):
+    """Validated Search rows plus GitHub's completeness signal."""
+
+    items: list[dict[str, Any]]
+    incomplete: bool
+    total_count: int
+
+
 class GitHubClient:
     """Client for GitHub API and raw content access.
 
@@ -200,11 +225,22 @@ class GitHubClient:
         # Session defaults stay unauthenticated so raw index fetches never
         # inherit a PAT. API calls pass :func:`_github_api_headers` explicitly.
         self._client = http_client or HTTPClient(headers=settings.default_headers)
-        # Short, agent-quotable note about the last ``search_pocs`` path taken
-        # (indexes vs Search fallback). Consumed by ExploitService status.
-        self.last_search_detail: str = ""
 
     def search_pocs(self, cve_id: str, limit: int | None = None) -> list[Exploit]:
+        """Search for GitHub PoCs, returning only the legacy list result."""
+        result = self.search_pocs_with_detail(cve_id, limit=limit)
+        if not result.exploits:
+            if result.status.status is FetchStatus.RATE_LIMITED:
+                raise RateLimitError(result.status.detail or "GitHub sources rate limited")
+            if result.status.status is FetchStatus.ERROR:
+                if result.status.category == "offline":
+                    raise OfflineError(result.status.detail or "GitHub sources unavailable offline")
+                raise HTTPError(result.status.detail or "GitHub sources unavailable")
+        return result.exploits
+
+    def search_pocs_with_detail(
+        self, cve_id: str, limit: int | None = None
+    ) -> GitHubSearchResult:
         """Search for PoCs on GitHub via Nomi-sec, TrickestCVE, and Search fallback.
 
         Curated indexes are consulted first and unioned (deduped by repo URL).
@@ -230,16 +266,22 @@ class GitHubClient:
             limit: Optional cap on results. Applied before enrichment.
 
         Returns:
-            :class:`Exploit` objects sorted by stars (descending). Entries past
-            the enrichment budget carry ``language=None`` (unknown).
+            Results and request-local diagnostics. Exploits are sorted by stars
+            (descending); entries past the enrichment budget carry
+            ``language=None`` (unknown).
         """
         cve_id = cve_id.upper()
         cve_year = cve_id.split("-")[1]
-        self.last_search_detail = ""
+
+        source_statuses: list[SourceStatus] = []
 
         # Nomi-sec entries carry stars/forks inline, so they seed the ranking.
         candidates: dict[str, Exploit] = {}
-        for repo in self._fetch_nomi(cve_id, cve_year):
+        nomi_rows, nomi_status = collect_source(
+            "nomi_sec", lambda: self._fetch_nomi(cve_id, cve_year)
+        )
+        source_statuses.append(nomi_status)
+        for repo in nomi_rows:
             url = repo.get("html_url", "")
             if not url or _is_aggregator(url):
                 continue
@@ -260,7 +302,11 @@ class GitHubClient:
                 ),
             )
 
-        for url in self._fetch_trickest(cve_id, cve_year):
+        trickest_urls, trickest_status = collect_source(
+            "trickest", lambda: self._fetch_trickest(cve_id, cve_year)
+        )
+        source_statuses.append(trickest_status)
+        for url in trickest_urls:
             if _is_aggregator(url):
                 continue
             key = _repo_key(url)
@@ -284,7 +330,39 @@ class GitHubClient:
         # GitHub Search already knows about (e.g. CVE-YYYY-NNNNN-named repos).
         if not candidates:
             used_search_fallback = True
-            for repo in self._fetch_github_search(cve_id):
+
+            search_partial_detail = ""
+
+            def fetch_search_rows() -> list[dict[str, Any]]:
+                nonlocal search_partial_detail
+                payload = self._fetch_github_search(cve_id)
+                partial_reasons: list[str] = []
+                if payload.incomplete:
+                    partial_reasons.append(
+                        "GitHub Search reported incomplete_results=true"
+                    )
+                if payload.total_count > 0 and not payload.items:
+                    partial_reasons.append(
+                        f"GitHub Search reported total_count={payload.total_count} "
+                        "but returned no items"
+                    )
+                search_partial_detail = "; ".join(partial_reasons)
+                return payload.items
+
+            search_rows, search_status = collect_source(
+                "github_search", fetch_search_rows
+            )
+            if search_partial_detail:
+                search_status = SourceStatus(
+                    name="github_search",
+                    status=FetchStatus.ERROR,
+                    count=len(search_rows),
+                    category="partial",
+                    retryable=True,
+                    detail=search_partial_detail,
+                )
+            source_statuses.append(search_status)
+            for repo in search_rows:
                 url = repo.get("html_url", "")
                 if not url or _is_aggregator(url):
                     continue
@@ -311,15 +389,13 @@ class GitHubClient:
                 )
 
         if used_search_fallback:
-            self.last_search_detail = (
+            detail = (
                 "Nomi-sec and TrickestCVE indexes empty; used GitHub Search API fallback"
             )
         elif candidates:
-            self.last_search_detail = "Results from Nomi-sec and/or TrickestCVE indexes"
+            detail = "Results from Nomi-sec and/or TrickestCVE indexes"
         else:
-            self.last_search_detail = (
-                "No PoC repositories found in indexes or GitHub Search"
-            )
+            detail = "No PoC repositories found in indexes or GitHub Search"
 
         exploits = sorted(
             candidates.values(),
@@ -335,38 +411,120 @@ class GitHubClient:
         # budget: the union of both indexes can be 70+ repos for a popular CVE.
         # Un-enriched entries keep ``language=None`` — unknown, not "N/A".
         enrich_count = limit if limit is not None else DEFAULT_ENRICH_LIMIT
-        return [
-            self._enrich(ex) if i < enrich_count else ex
-            for i, ex in enumerate(exploits)
+        enriched: list[Exploit] = []
+        metadata_failures: list[HTTPError] = []
+        metadata_successes = 0
+        halt_metadata = False
+        for i, exploit in enumerate(exploits):
+            if i >= enrich_count or halt_metadata:
+                enriched.append(exploit)
+                continue
+            try:
+                enriched.append(self._enrich(exploit))
+                metadata_successes += 1
+            except HTTPError as exc:
+                # Index discovery already proved this candidate exists. Repo
+                # metadata is optional enrichment; losing every known hit when
+                # it throttles/offlines turns a partial answer into false empty.
+                metadata_failures.append(exc)
+                enriched.append(exploit)
+                # Repeating a request after a rate limit (or in offline mode)
+                # only burns time and can worsen throttling. Other transient
+                # HTTP failures remain isolated to the affected repository.
+                if isinstance(exc, (RateLimitError, OfflineError)):
+                    halt_metadata = True
+
+        if metadata_failures:
+            primary_error = next(
+                (
+                    exc
+                    for exc in metadata_failures
+                    if isinstance(exc, RateLimitError)
+                ),
+                metadata_failures[0],
+            )
+            category, retryable = categorize_exception(primary_error)
+            source_statuses.append(
+                SourceStatus(
+                    name="github_metadata",
+                    status=(
+                        FetchStatus.RATE_LIMITED
+                        if isinstance(primary_error, RateLimitError)
+                        else FetchStatus.ERROR
+                    ),
+                    count=metadata_successes,
+                    category=category,
+                    retryable=retryable,
+                    detail=(
+                        f"{len(metadata_failures)} repository metadata lookup(s) failed "
+                        f"({type(primary_error).__name__})"
+                    ),
+                )
+            )
+        degraded = [
+            status
+            for status in source_statuses
+            if status.status in {FetchStatus.RATE_LIMITED, FetchStatus.ERROR}
         ]
+        if degraded:
+            degraded_detail = ", ".join(
+                f"{status.name}:{status.status.value}({status.detail or status.category})"
+                for status in degraded
+            )
+            detail = f"{detail}; degraded sources: {degraded_detail}"
+            primary = next(
+                (
+                    status
+                    for status in degraded
+                    if status.status is FetchStatus.RATE_LIMITED
+                ),
+                degraded[0],
+            )
+            aggregate_status = SourceStatus(
+                name="github",
+                status=primary.status,
+                count=len(enriched),
+                category=primary.category,
+                retryable=any(status.retryable for status in degraded),
+                detail=detail,
+            )
+        else:
+            aggregate_status = SourceStatus(
+                name="github",
+                status=FetchStatus.OK if enriched else FetchStatus.EMPTY,
+                count=len(enriched),
+                detail=detail,
+            )
+        return GitHubSearchResult(
+            exploits=enriched,
+            detail=detail,
+            status=aggregate_status,
+        )
 
     def _fetch_nomi(self, cve_id: str, cve_year: str) -> list[dict[str, Any]]:
         """Fetch the Nomi-sec PoC index entry for a CVE."""
         url = f"{NOMI_SEC_POC_BASE}/{cve_year}/{cve_id}.json"
-        try:
-            data = self._client.get_json(url, headers=_raw_content_headers())
-        except (RateLimitError, OfflineError):
-            # Throttling / offline cache-miss must surface, never read as
-            # "no PoCs found".
-            raise
-        except HTTPError:
-            logger.debug("Nomi-sec lookup failed for %s", cve_id)
+        data = self._client.get_json(
+            url,
+            headers=_raw_content_headers(),
+            raise_on_invalid_json=True,
+        )
+        if data is None:
             return []
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            raise HTTPError(
+                f"Nomi-sec returned an invalid index payload for {cve_id}",
+                url=url,
+            )
+        return data
 
     def _fetch_trickest(self, cve_id: str, cve_year: str) -> list[str]:
         """Fetch and parse the TrickestCVE markdown page for a CVE."""
         url = f"{TRICKEST_CVE_BASE}/{cve_year}/{cve_id}.md"
-        try:
-            text = self._client.get_text(url, headers=_raw_content_headers())
-        except (RateLimitError, OfflineError):
-            raise
-        except HTTPError:
-            logger.debug("TrickestCVE lookup failed for %s", cve_id)
-            return []
+        text = self._client.get_text(url, headers=_raw_content_headers())
         return self._parse_trickest_md(text) if text else []
 
-    def _fetch_github_search(self, cve_id: str) -> list[dict[str, Any]]:
+    def _fetch_github_search(self, cve_id: str) -> _GitHubSearchPayload:
         """Search GitHub repositories by CVE id (recall fallback).
 
         Used only when Nomi-sec and TrickestCVE produced no candidates.
@@ -384,6 +542,7 @@ class GitHubClient:
                 url,
                 headers=_github_api_headers(self.api_token),
                 params=params,
+                raise_on_invalid_json=True,
             )
         except (RateLimitError, OfflineError):
             raise
@@ -397,6 +556,7 @@ class GitHubClient:
                         url,
                         headers=_github_api_headers(None),
                         params=params,
+                        raise_on_invalid_json=True,
                     )
                 except (RateLimitError, OfflineError):
                     raise
@@ -406,10 +566,35 @@ class GitHubClient:
             else:
                 logger.debug("GitHub Search lookup failed for %s", cve_id)
                 raise
-        if not isinstance(data, dict):
-            return []
-        items = data.get("items")
-        return items if isinstance(items, list) else []
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not all(
+            isinstance(item, dict) for item in items
+        ):
+            raise HTTPError(
+                f"GitHub Search returned an invalid payload for {cve_id}",
+                url=url,
+            )
+        incomplete = data.get("incomplete_results")
+        if not isinstance(incomplete, bool):
+            raise HTTPError(
+                f"GitHub Search returned an invalid incomplete_results flag for {cve_id}",
+                url=url,
+            )
+        total_count = data.get("total_count")
+        if (
+            not isinstance(total_count, int)
+            or isinstance(total_count, bool)
+            or total_count < 0
+        ):
+            raise HTTPError(
+                f"GitHub Search returned an invalid total_count for {cve_id}",
+                url=url,
+            )
+        return _GitHubSearchPayload(
+            items=items,
+            incomplete=incomplete,
+            total_count=total_count,
+        )
 
     def _enrich(self, exploit: Exploit) -> Exploit:
         """Fill in language, freshness, labels, and trust from the GitHub API."""
@@ -497,9 +682,19 @@ class GitHubClient:
         """
         url = f"{GITHUB_API_BASE}/repos/{full_name}"
         try:
-            data = self._client.get_json(url, headers=_github_api_headers(self.api_token))
+            data = self._client.get_json(
+                url,
+                headers=_github_api_headers(self.api_token),
+                raise_on_invalid_json=True,
+            )
+            if data is None:
+                return None
             if isinstance(data, dict) and "html_url" in data:
                 return data
+            raise HTTPError(
+                f"GitHub returned invalid repository metadata for {full_name}",
+                url=url,
+            )
         except (RateLimitError, OfflineError):
             raise
         except HTTPError as exc:
@@ -509,8 +704,12 @@ class GitHubClient:
             if exc.status_code == 401 and self.api_token:
                 try:
                     data = self._client.get_json(
-                        url, headers=_github_api_headers(None)
+                        url,
+                        headers=_github_api_headers(None),
+                        raise_on_invalid_json=True,
                     )
+                    if data is None:
+                        return None
                     if isinstance(data, dict) and "html_url" in data:
                         return data
                 except (RateLimitError, OfflineError):
@@ -518,9 +717,12 @@ class GitHubClient:
                 except HTTPError as retry_exc:
                     if retry_exc.status_code == 404:
                         return None
-                    logger.debug("GitHub API error for %s: %s", full_name, retry_exc)
-                return None
-            logger.debug("GitHub API error for %s: %s", full_name, exc)
+                    raise
+                raise HTTPError(
+                    f"GitHub returned invalid repository metadata for {full_name}",
+                    url=url,
+                ) from exc
+            raise
         return None
 
     def _get_repo_language(self, full_name: str) -> str:
@@ -550,21 +752,11 @@ class GitHubClient:
         repo_path = repo_url.split("https://github.com/")[-1]
         for branch in ("main", "master"):
             url = f"{GITHUB_RAW_BASE}/{repo_path}/refs/heads/{branch}/README.md"
-            try:
-                text = self._client.get_text(url, headers=_raw_content_headers())
-                if text:
-                    md = markdown(text)
-                    soup = BeautifulSoup(md, "html.parser")
-                    return soup.get_text()
-            except OfflineError:
-                raise
-            except RateLimitError:
-                # A throttled fetch is an upstream failure, not a missing README:
-                # let it propagate so the caller can report UPSTREAM_ERROR instead
-                # of masquerading as a genuine 404 (NO_RESULTS) via the loop below.
-                raise
-            except HTTPError:
-                continue
+            text = self._client.get_text(url, headers=_raw_content_headers())
+            if text:
+                md = markdown(text)
+                soup = BeautifulSoup(md, "html.parser")
+                return soup.get_text()
         return ""
 
     def close(self) -> None:

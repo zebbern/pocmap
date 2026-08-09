@@ -25,13 +25,16 @@ from pocmap.utils.http import (
     HTTPClient,
     HTTPError,
     OfflineError,
-    RateLimitError,
     fetch_json,
     fetch_text,
     is_programming_error,
 )
 
 logger = logging.getLogger(__name__)
+
+_MISSING_JSON = object()
+_MISSING_TEXT = "__POCMAP_MISSING_EPSS_CATALOGUE__"
+_CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d+$", re.IGNORECASE)
 
 
 class CVEOrgClient:
@@ -79,17 +82,31 @@ class CVEOrgClient:
 
         url = f"{CVE_ORG_GIT_RAW}/{year}/{batch}/{cve_id.upper()}.json"
         try:
-            data = self._client.get_json(url, headers=settings.github_headers)
+            data = self._client.get_json(
+                url,
+                # Public raw content does not need a GitHub API token. A stale
+                # PAT can make raw.githubusercontent.com return a misleading
+                # 404, sending a published CVE down the partial AWG fallback.
+                headers=settings.default_headers,
+                raise_on_invalid_json=True,
+            )
             if isinstance(data, dict):
-                return self._parse_record(data)
-        except OfflineError:
-            # Offline cache-miss must surface, not degrade to "not found".
-            raise
-        except RateLimitError:
-            # A throttled upstream is not a 404 — surface it, don't swallow.
-            raise
+                record = self._parse_record(data)
+                if str(record.get("cve_id") or "").upper() == cve_id.upper():
+                    return record
+                raise HTTPError(
+                    f"CVE.org returned an invalid record payload for {cve_id}",
+                    url=url,
+                )
+            if data is not None:
+                raise HTTPError(
+                    f"CVE.org returned an invalid record payload for {cve_id}",
+                    url=url,
+                )
         except HTTPError:
-            logger.debug("CVE.org record not found for %s", cve_id)
+            # Only the helper's 404/default path reaches the fallback below.
+            # Transport, throttle, offline and parse failures are not absence.
+            raise
 
         # Fallback: try the CVE AWG API for reserved/rejected states
         return self._get_cve_state_from_api(cve_id)
@@ -110,7 +127,7 @@ class CVEOrgClient:
         )
 
         record: dict[str, Any] = {
-            "cve_id": metadata.get("cveID", ""),
+            "cve_id": metadata.get("cveId", ""),
             "state": metadata.get("state", "UNKNOWN"),
             "publication_date": metadata.get("datePublished"),
             "vendor": affected.get("vendor") if affected else None,
@@ -236,22 +253,27 @@ class CVEOrgClient:
         """Query the CVE AWG API to check for reserved/rejected states."""
         url = f"https://cveawg.mitre.org/api/cve-id/{cve_id.upper()}"
         try:
-            data = self._client.get_json(url, headers=settings.default_headers)
-            if isinstance(data, dict) and "state" in data:
+            data = self._client.get_json(
+                url,
+                headers=settings.default_headers,
+                raise_on_invalid_json=True,
+            )
+            state = data.get("state") if isinstance(data, dict) else None
+            if isinstance(state, str) and state.strip():
                 return {
                     "cve_id": cve_id.upper(),
-                    "state": data["state"],
+                    "state": state.strip(),
                     "publication_date": None,
                     "vendor": None,
                     "affected_product": None,
                 }
-        except OfflineError:
-            raise
-        except RateLimitError:
-            # A throttled upstream is not a 404 — surface it, don't swallow.
-            raise
+            if data is not None:
+                raise HTTPError(
+                    f"CVE AWG returned an invalid state payload for {cve_id}",
+                    url=url,
+                )
         except HTTPError:
-            pass
+            raise
         return None
 
     def get_epss(self, cve_id: str) -> float | None:
@@ -265,7 +287,17 @@ class CVEOrgClient:
         Returns:
             EPSS score as a percentage (0-100), or *None* if unavailable.
         """
-        index = self._ensure_epss_index()
+        try:
+            index = self._ensure_epss_index()
+        except Exception as exc:
+            if is_programming_error(exc):
+                raise
+            logger.warning(
+                "FIRST EPSS bulk catalogue unavailable for %s; trying API: %s",
+                cve_id,
+                exc,
+            )
+            return self._get_epss_from_api(cve_id)
         if index:
             score = index.get(cve_id.upper())
             if score is not None:
@@ -282,17 +314,18 @@ class CVEOrgClient:
         wrong for a hundred — it is N network calls, and it fails in offline
         mode. This is one cached bulk download and then pure dict lookups.
 
-        An empty mapping means the feed did not load, which is distinguishable
-        from "this CVE has no score".
+        Operational, schema, and empty-feed failures raise :class:`HTTPError`;
+        a successful mapping can therefore be used as an authoritative bulk
+        lookup without conflating an unavailable feed with missing scores.
         """
         return dict(self._ensure_epss_index())
 
     def kev_ids(self) -> set[str]:
         """Return every CVE ID in the CISA KEV catalogue, uppercased.
 
-        Empty means the catalogue did not load — *not* that nothing is known to
-        be exploited. Callers must not report `kev_status: false` off an empty
-        catalogue without saying the source was unavailable.
+        Operational, schema, and empty-catalogue failures raise
+        :class:`HTTPError`, so callers may treat membership in the returned set
+        as authoritative for that successful catalogue load.
         """
         self.is_kev("CVE-0000-0000")  # forces load + index build
         return set(self._kev_index or {})
@@ -302,13 +335,16 @@ class CVEOrgClient:
         """Fold EPSS rows into a ``{CVE-ID: score 0-100}`` mapping."""
         index: dict[str, float] = {}
         for row in rows:
-            cve = str(row.get("cve", "")).upper()
-            if not cve:
+            cve = str(row.get("cve", "")).strip().upper()
+            if not _CVE_ID_RE.fullmatch(cve):
                 continue
             try:
-                index[cve] = math.trunc(float(row["epss"]) * 10000) / 100
+                score = float(row["epss"])
             except (ValueError, KeyError, TypeError):
                 continue
+            if not math.isfinite(score) or not 0 <= score <= 1:
+                continue
+            index[cve] = math.trunc(score * 10000) / 100
         return index
 
     def _ensure_epss_index(self) -> dict[str, float]:
@@ -332,20 +368,34 @@ class CVEOrgClient:
 
     def _load_epss_cache(self) -> None:
         """Load EPSS data from the cached CSV straight into the index."""
-        rows: list[dict[str, str]] = []
-        try:
-            text = fetch_text(EPSS_CSV_URL, headers=settings.default_headers)
-            if text:
-                # The feed opens with a metadata comment
-                # ("#model_version:...,score_date:..."), which DictReader would
-                # otherwise consume as the header row and yield garbage keys.
-                lines = [ln for ln in text.splitlines() if not ln.startswith("#")]
-                rows = list(csv.DictReader(lines))
-        except Exception as exc:
-            if is_programming_error(exc) or isinstance(exc, OfflineError):
-                raise
-            logger.warning("Failed to load EPSS cache: %s", exc)
-        self._epss_index = self._build_epss_index(rows)
+        text = self._client.get_text(
+            EPSS_CSV_URL,
+            headers=settings.default_headers,
+            default=_MISSING_TEXT,
+        )
+        if text == _MISSING_TEXT or not text.strip():
+            raise HTTPError(
+                "FIRST EPSS catalogue is missing or empty",
+                status_code=404 if text == _MISSING_TEXT else None,
+                url=EPSS_CSV_URL,
+            )
+
+        # The feed opens with a metadata comment
+        # ("#model_version:...,score_date:..."), which DictReader would
+        # otherwise consume as the header row and yield garbage keys.
+        lines = [ln for ln in text.splitlines() if not ln.startswith("#")]
+        reader = csv.DictReader(lines)
+        fields = set(reader.fieldnames or ())
+        if not {"cve", "epss"}.issubset(fields):
+            raise HTTPError("FIRST EPSS catalogue has an invalid schema", url=EPSS_CSV_URL)
+        index = self._build_epss_index(reader)
+        if not index:
+            raise HTTPError(
+                "FIRST EPSS catalogue contains no valid scores",
+                url=EPSS_CSV_URL,
+            )
+
+        self._epss_index = index
         # Release the parsed rows: the index is the only thing read afterwards.
         self._epss_cache = []
         self._epss_loaded = True
@@ -353,16 +403,35 @@ class CVEOrgClient:
     def _get_epss_from_api(self, cve_id: str) -> float | None:
         """Query the FIRST EPSS API directly."""
         url = f"{EPSS_API_URL}?cve={cve_id.upper()}"
+        data = self._client.get_json(
+            url,
+            headers=settings.default_headers,
+            default=_MISSING_JSON,
+            raise_on_invalid_json=True,
+        )
+        if data is _MISSING_JSON or not isinstance(data, dict):
+            raise HTTPError("FIRST EPSS API returned an invalid payload", url=url)
+        rows = data.get("data")
+        if not isinstance(rows, list):
+            raise HTTPError("FIRST EPSS API returned an invalid payload", url=url)
+        if not rows:
+            return None
+        row = rows[0]
+        if not isinstance(row, dict):
+            raise HTTPError("FIRST EPSS API returned an invalid score row", url=url)
+        response_cve = row.get("cve")
+        if (
+            not isinstance(response_cve, str)
+            or response_cve.upper() != cve_id.upper()
+        ):
+            raise HTTPError("FIRST EPSS API returned a mismatched CVE row", url=url)
         try:
-            data = fetch_json(url, headers=settings.default_headers)
-            if data and data.get("data"):
-                epss_value = float(data["data"][0]["epss"])
-                return math.trunc(epss_value * 10000) / 100
-        except OfflineError:
-            raise
-        except (HTTPError, KeyError, ValueError, TypeError, IndexError) as exc:
-            logger.debug("FIRST EPSS API failed for %s: %s", cve_id, exc)
-        return None
+            epss_value = float(row["epss"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPError("FIRST EPSS API returned an invalid score row", url=url) from exc
+        if not math.isfinite(epss_value) or not 0 <= epss_value <= 1:
+            raise HTTPError("FIRST EPSS API returned an invalid score", url=url)
+        return math.trunc(epss_value * 10000) / 100
 
     def load_kev(self) -> list[dict[str, Any]]:
         """Load and cache CISA's Known Exploited Vulnerabilities catalog.
@@ -373,17 +442,55 @@ class CVEOrgClient:
         if self._kev_cache is not None:
             return self._kev_cache
 
-        try:
-            data = fetch_json(CISA_KEV_URL, headers=settings.default_headers)
-            if data and "vulnerabilities" in data:
-                self._kev_cache = data["vulnerabilities"]
-                return self._kev_cache
-        except OfflineError:
-            raise
-        except HTTPError as exc:
-            logger.warning("Failed to load CISA KEV: %s", exc)
+        data = self._client.get_json(
+            CISA_KEV_URL,
+            headers=settings.default_headers,
+            default=_MISSING_JSON,
+            raise_on_invalid_json=True,
+        )
 
-        self._kev_cache = []
+        vulnerabilities = data.get("vulnerabilities") if isinstance(data, dict) else None
+        if not isinstance(vulnerabilities, list) or not vulnerabilities:
+            # CISA's catalogue is necessarily non-empty. A 404, malformed JSON,
+            # or an unexpected payload must not become "every CVE is not KEV".
+            raise HTTPError("CISA KEV response did not contain a vulnerability catalogue")
+
+        valid_vulnerabilities = [
+            row
+            for row in vulnerabilities
+            if isinstance(row, dict)
+            and isinstance(row.get("cveID"), str)
+            and _CVE_ID_RE.fullmatch(row["cveID"].strip())
+        ]
+        if len(valid_vulnerabilities) != len(vulnerabilities):
+            raise HTTPError(
+                "CISA KEV response contained an invalid CVE record",
+                url=CISA_KEV_URL,
+            )
+
+        catalogue_count = data.get("count")
+        if (
+            not isinstance(catalogue_count, int)
+            or isinstance(catalogue_count, bool)
+            or catalogue_count < 0
+        ):
+            raise HTTPError(
+                "CISA KEV response contained an invalid catalogue count",
+                url=CISA_KEV_URL,
+            )
+        unique_cve_ids = {
+            str(row["cveID"]).strip().upper() for row in valid_vulnerabilities
+        }
+        if (
+            catalogue_count != len(unique_cve_ids)
+            or len(unique_cve_ids) != len(valid_vulnerabilities)
+        ):
+            raise HTTPError(
+                "CISA KEV response count did not match unique CVE IDs",
+                url=CISA_KEV_URL,
+            )
+
+        self._kev_cache = valid_vulnerabilities
         return self._kev_cache
 
     def is_kev(self, cve_id: str) -> tuple[bool, dict[str, Any] | None]:
@@ -497,7 +604,7 @@ class CVEOrgClient:
         batch = seq[:-3] + "xxx" if len(seq) >= 3 else "xxx"
         url = f"{CVE_ORG_GIT_RAW}/{year}/{batch}/{cve_id.upper()}.json"
         try:
-            data = self._client.get_json(url, headers=settings.github_headers)
+            data = self._client.get_json(url, headers=settings.default_headers)
             if isinstance(data, dict):
                 cna = data.get("containers", {}).get("cna", {})
                 cna_refs = cna.get("references", [])
@@ -526,7 +633,7 @@ class CVEOrgClient:
             batch = seq[:-3] + "xxx" if len(seq) >= 3 else "xxx"
             url = f"{CVE_ORG_GIT_RAW}/{year}/{batch}/{cve_id.upper()}.json"
             try:
-                data = self._client.get_json(url, headers=settings.github_headers)
+                data = self._client.get_json(url, headers=settings.default_headers)
                 if isinstance(data, dict):
                     cna = data.get("containers", {}).get("cna", {})
                     descriptions = cna.get("descriptions", [])

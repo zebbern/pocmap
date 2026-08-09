@@ -212,7 +212,7 @@ pocmap package debian:12 nginx
 pocmap package PyPI django --version 3.2.0 --fixable-only --format json
 
 # SARIF for code scanning, in a CI dependency gate
-pocmap package npm lodash --version 4.17.20 --format sarif --output out/
+pocmap package npm lodash --version 4.17.20 --format sarif --output out/lodash.sarif
 ```
 
 ```
@@ -355,6 +355,7 @@ unaffected: they still honour the TTL and refetch expired entries.
 | `POCMAP_CACHE_TTL` | `3600` | Seconds a cached entry stays fresh. |
 | `POCMAP_CACHE_MAX_MB` | `200` | On-disk cache cap (MB) before LRU eviction. |
 | `POCMAP_OFFLINE` | `false` | Serve only from cache; a miss errors instead of hitting the network. |
+| `POCMAP_HTTP_TRUST_ENV` | `true` | Requests proxy, CA bundle, and `.netrc` inheritance. Set to `false` to opt out. Read from the process environment only; a project `.env` file cannot change it. |
 
 ## Diagnostics: doctor and cache
 
