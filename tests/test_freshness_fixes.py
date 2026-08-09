@@ -22,6 +22,7 @@ import pytest
 
 from pocmap.services.bb_service import BugBountyService
 from pocmap.services.lab_service import LabService
+from pocmap.utils.http import FetchStatus, HTTPError, OfflineError, RateLimitError
 
 # ---------------------------------------------------------------------------
 # 0xdf HackTheBox parser — stopped fabricating machine names
@@ -100,6 +101,344 @@ def test_a_pentesterland_hit_no_longer_suppresses_bugbounty_hunting(
 
     sources = {r.source for r in svc.find_reports("CVE-2021-44228")}
     assert sources == {BugBountySource.PENTESTERLAND, BugBountySource.BUGBOUNTY_HUNTING}
+
+
+def test_bug_bounty_status_keeps_partial_results_and_reports_each_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.bb_service as mod
+    from pocmap.models import BugBountySource
+
+    def fake_json(url: str, **_: Any) -> Any:
+        if url == mod.H1_POC_FLAGS_URL:
+            raise RateLimitError("throttled", status_code=429)
+        if url == mod.PENTESTERLAND_URL:
+            return {
+                "data": [
+                    {
+                        "Links": [
+                            {
+                                "Title": "CVE-2021-44228 technical write-up",
+                                "Link": "https://pentester.land/writeup",
+                            }
+                        ]
+                    }
+                ]
+            }
+        raise AssertionError(f"unexpected JSON URL: {url}")
+
+    def fake_text(url: str, **_: Any) -> str:
+        if url == mod.H1_REPORTS_URL:
+            return (
+                "title,link\n"
+                "CVE-2021-44228 HackerOne report,hackerone.com/reports/1\n"
+            )
+        if url == mod.BB_HUNTING_URL:
+            raise HTTPError("upstream unavailable", status_code=503)
+        raise AssertionError(f"unexpected text URL: {url}")
+
+    monkeypatch.setattr(mod, "fetch_json", fake_json)
+    monkeypatch.setattr(mod, "fetch_text", fake_text)
+
+    result = BugBountyService(http_client=MagicMock()).find_reports_with_status(
+        "CVE-2021-44228"
+    )
+
+    assert [report.source for report in result.reports] == [
+        BugBountySource.HACKERONE,
+        BugBountySource.PENTESTERLAND
+    ]
+    statuses = {status.name: status for status in result.sources}
+    assert statuses["hackerone"].status is FetchStatus.RATE_LIMITED
+    assert statuses["hackerone"].count == 1
+    assert result.reports[0].has_poc is None
+    assert statuses["pentesterland"].status is FetchStatus.OK
+    assert statuses["pentesterland"].count == 1
+    assert statuses["bugbounty_hunting"].status is FetchStatus.ERROR
+
+
+def test_bug_bounty_legacy_list_still_propagates_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.bb_service as mod
+
+    def offline(*_: Any, **__: Any) -> Any:
+        raise OfflineError("offline")
+
+    monkeypatch.setattr(mod, "fetch_text", offline)
+
+    with pytest.raises(OfflineError):
+        BugBountyService(http_client=MagicMock()).find_reports("CVE-2021-44228")
+
+
+def test_bug_bounty_legacy_list_still_degrades_operational_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.bb_service as mod
+
+    def unavailable(*_: Any, **__: Any) -> Any:
+        raise HTTPError("upstream unavailable", status_code=503)
+
+    monkeypatch.setattr(mod, "fetch_json", unavailable)
+    monkeypatch.setattr(mod, "fetch_text", unavailable)
+
+    assert BugBountyService(http_client=MagicMock()).find_reports("CVE-2021-44228") == []
+
+
+def test_hackerone_legacy_search_retains_rows_parsed_before_a_late_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.bb_service as mod
+
+    class Flags(dict[str, bool]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "2":
+                raise HTTPError("late flags failure", status_code=503)
+            return super().get(key, default)
+
+    monkeypatch.setattr(mod, "fetch_json", lambda *_a, **_k: Flags({"1": True}))
+    monkeypatch.setattr(
+        mod,
+        "fetch_text",
+        lambda *_a, **_k: (
+            "title,link\n"
+            "CVE-2021-44228 first,hackerone.com/reports/1\n"
+            "CVE-2021-44228 second,hackerone.com/reports/2\n"
+        ),
+    )
+
+    reports = BugBountyService(http_client=MagicMock()).search_hackerone(
+        "CVE-2021-44228"
+    )
+
+    assert [report.url for report in reports] == [
+        "https://hackerone.com/reports/1",
+        "https://hackerone.com/reports/2",
+    ]
+    assert reports[0].has_poc is True
+    assert reports[1].has_poc is None
+
+
+def test_bug_bounty_missing_catalogues_are_errors_not_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.bb_service as mod
+
+    monkeypatch.setattr(
+        mod,
+        "fetch_text",
+        lambda _url, **kwargs: kwargs.get("default", ""),
+    )
+    monkeypatch.setattr(
+        mod,
+        "fetch_json",
+        lambda _url, **kwargs: kwargs.get("default"),
+    )
+
+    result = BugBountyService(http_client=MagicMock()).find_reports_with_status(
+        "CVE-2021-44228"
+    )
+
+    assert result.reports == []
+    assert all(status.status is FetchStatus.ERROR for status in result.sources)
+
+
+def test_hackerone_malformed_core_catalogue_is_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.bb_service as mod
+
+    monkeypatch.setattr(mod, "fetch_text", lambda *_args, **_kwargs: "title,link\n")
+    monkeypatch.setattr(mod, "fetch_json", lambda *_args, **_kwargs: {"1": True})
+
+    result = BugBountyService(http_client=MagicMock()).find_reports_with_status(
+        "CVE-2021-44228"
+    )
+
+    status = next(source for source in result.sources if source.name == "hackerone")
+    assert status.status is FetchStatus.ERROR
+
+
+def test_pentesterland_finds_exact_cve_in_a_later_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.bb_service as mod
+
+    monkeypatch.setattr(
+        mod,
+        "fetch_json",
+        lambda *_args, **_kwargs: {
+            "data": [
+                {
+                    "Links": [
+                        {"Title": "Unrelated report", "Link": "https://example.test/1"},
+                        {
+                            "Title": "CVE-2023-41969 technical write-up",
+                            "Link": "https://example.test/2",
+                        },
+                    ]
+                }
+            ]
+        },
+    )
+
+    reports = BugBountyService(http_client=MagicMock())._query_pentesterland(
+        "CVE-2023-41969"
+    )
+
+    assert [report.url for report in reports] == ["https://example.test/2"]
+
+
+def test_bug_bounty_sources_reject_longer_cve_prefix_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.bb_service as mod
+
+    def fake_json(url: str, **_: Any) -> Any:
+        if url == mod.H1_POC_FLAGS_URL:
+            return {"1": True}
+        return {
+            "data": [
+                {
+                    "Links": [
+                        {
+                            "Title": "CVE-2026-31413 write-up",
+                            "Link": "https://example.test/longer",
+                        }
+                    ]
+                }
+            ]
+        }
+
+    def fake_text(url: str, **_: Any) -> str:
+        if url == mod.H1_REPORTS_URL:
+            return "title,link\nCVE-2026-31413 report,hackerone.com/reports/1\n"
+        return "Index entry for CVE-2026-31413"
+
+    monkeypatch.setattr(mod, "fetch_json", fake_json)
+    monkeypatch.setattr(mod, "fetch_text", fake_text)
+
+    result = BugBountyService(http_client=MagicMock()).find_reports_with_status(
+        "CVE-2026-3141"
+    )
+
+    assert result.reports == []
+    assert all(source.status is FetchStatus.EMPTY for source in result.sources)
+
+
+# ---------------------------------------------------------------------------
+# Lab sources report independent health
+# ---------------------------------------------------------------------------
+
+def test_lab_status_keeps_partial_results_and_reports_each_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.lab_service as mod
+    from pocmap.models import LabPlatform
+
+    def fake_text(url: str, **_: Any) -> str:
+        if url == mod.VULHUB_TOML_URL:
+            raise RateLimitError("throttled", status_code=429)
+        if url == mod.HTB_TAGS_URL:
+            return _tags_html("CVE-2021-44228", ["HTB: Crafty"])
+        raise AssertionError(f"unexpected text URL: {url}")
+
+    monkeypatch.setattr(mod, "fetch_text", fake_text)
+
+    result = LabService(http_client=MagicMock()).find_labs_with_status("CVE-2021-44228")
+
+    assert [lab.platform for lab in result.labs] == [LabPlatform.HACKTHEBOX]
+    statuses = {status.name: status for status in result.sources}
+    assert statuses["vulhub"].status is FetchStatus.RATE_LIMITED
+    assert statuses["hackthebox"].status is FetchStatus.OK
+    assert statuses["hackthebox"].count == 1
+
+
+def test_lab_legacy_list_still_propagates_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.lab_service as mod
+
+    def offline(*_: Any, **__: Any) -> str:
+        raise OfflineError("offline")
+
+    monkeypatch.setattr(mod, "fetch_text", offline)
+
+    with pytest.raises(OfflineError):
+        LabService(http_client=MagicMock()).find_labs("CVE-2021-44228")
+
+
+def test_lab_legacy_list_still_degrades_operational_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.lab_service as mod
+
+    def unavailable(*_: Any, **__: Any) -> str:
+        raise HTTPError("upstream unavailable", status_code=503)
+
+    monkeypatch.setattr(mod, "fetch_text", unavailable)
+
+    assert LabService(http_client=MagicMock()).find_labs("CVE-2021-44228") == []
+
+
+def test_lab_missing_catalogues_are_errors_not_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.lab_service as mod
+
+    monkeypatch.setattr(
+        mod,
+        "fetch_text",
+        lambda _url, **kwargs: kwargs.get("default", ""),
+    )
+
+    result = LabService(http_client=MagicMock()).find_labs_with_status(
+        "CVE-2021-44228"
+    )
+
+    assert result.labs == []
+    assert all(status.status is FetchStatus.ERROR for status in result.sources)
+
+
+def test_hackthebox_login_page_is_an_error_not_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.lab_service as mod
+
+    def fake_text(url: str, **_: Any) -> str:
+        if url == mod.VULHUB_TOML_URL:
+            return '[[environment]]\ncve=["CVE-1999-0001"]\npath="old/test"\n'
+        return "<html><title>Sign in</title></html>"
+
+    monkeypatch.setattr(mod, "fetch_text", fake_text)
+
+    result = LabService(http_client=MagicMock()).find_labs_with_status(
+        "CVE-2021-44228"
+    )
+
+    status = next(source for source in result.sources if source.name == "hackthebox")
+    assert status.status is FetchStatus.ERROR
+
+
+def test_vulhub_finds_cve_after_the_first_catalogue_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pocmap.services.lab_service as mod
+
+    monkeypatch.setattr(
+        mod,
+        "fetch_text",
+        lambda *_args, **_kwargs: (
+            '[[environment]]\n'
+            'cve=["CVE-2016-1897", "CVE-2016-1898"]\n'
+            'path="ffmpeg/CVE-2016-1898"\n'
+        ),
+    )
+
+    labs = LabService(http_client=MagicMock())._query_vulhub("CVE-2016-1898")
+
+    assert len(labs) == 1
+    assert labs[0].name == "CVE-2016-1898"
 
 
 # ---------------------------------------------------------------------------

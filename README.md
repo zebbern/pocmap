@@ -1,6 +1,6 @@
 # PocMap
 
-[![Version](https://img.shields.io/badge/version-2.8.2-blue.svg)](https://github.com/zebbern/pocmap)
+[![Version](https://img.shields.io/badge/version-2.9.0-blue.svg)](https://github.com/zebbern/pocmap)
 [![PyPI](https://img.shields.io/pypi/v/pocmap.svg)](https://pypi.org/project/pocmap/)
 [![Docs](https://img.shields.io/badge/docs-zebbern.github.io-blue.svg)](https://zebbern.github.io/pocmap/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
@@ -67,8 +67,8 @@ console script over STDIO.
 }
 ```
 
-Pin a release with `pocmap-mcp@X.Y.Z` as the last arg (that PyPI version must include the
-`pocmap-mcp` entry point). Optional env vars raise GitHub / NVD rate limits.
+Pin a release by changing the package arg to `pocmap[server]==X.Y.Z`; keep
+`pocmap-mcp` as the last arg. Optional env vars raise GitHub / NVD rate limits.
 
 
 ### Running the MCP Server

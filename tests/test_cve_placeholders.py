@@ -21,6 +21,7 @@ from pocmap.services.cve_service import (
     _affected_from_nvd,
     _blank_to_none,
 )
+from pocmap.utils.http import HTTPError, RateLimitError, ValidationError
 
 
 @pytest.mark.parametrize(
@@ -143,6 +144,208 @@ def test_unavailable_nvd_leaves_cve_org_data_intact() -> None:
 
     assert info.id == "CVE-2026-26832"
     assert (info.vendor, info.product) == ("N/A", "N/A")
+
+
+def test_unavailable_kev_is_unknown_without_losing_the_cve() -> None:
+    """A throttled enrichment is partial data, not ``False`` and not total failure."""
+    svc = _service(
+        {
+            "state": "PUBLISHED",
+            "vendor": "Apache",
+            "affected_product": "Log4j2",
+            "affected_products": [("Apache", "Log4j2")],
+            "cwe": ["CWE-502"],
+            "publication_date": "2021-12-10T00:00:00Z",
+            "base_score": 10.0,
+            "severity": "CRITICAL",
+            "cvss_version": "3.1",
+        },
+        None,
+    )
+    svc._cveorg.is_kev.side_effect = RateLimitError("throttled", status_code=429)  # type: ignore[attr-defined]
+
+    info = svc.get_cve_info("CVE-2021-44228")
+
+    assert info.kev_status is None
+    assert info.kev_source.status.value == "error"
+    assert info.kev_source.category == "rate_limited"
+    assert info.kev_source.retryable is True
+
+
+def test_unavailable_epss_does_not_discard_cve_or_skip_kev() -> None:
+    svc = _service(
+        {
+            "state": "PUBLISHED",
+            "vendor": "Apache",
+            "affected_product": "Log4j2",
+            "affected_products": [("Apache", "Log4j2")],
+            "cwe": ["CWE-502"],
+            "publication_date": "2021-12-10T00:00:00Z",
+            "base_score": 10.0,
+            "severity": "CRITICAL",
+            "cvss_version": "3.1",
+        },
+        None,
+    )
+    svc._cveorg.get_epss.side_effect = HTTPError(  # type: ignore[attr-defined]
+        "FIRST EPSS bulk and API unavailable",
+        status_code=503,
+    )
+    svc._cveorg.is_kev.return_value = (True, {"notes": ""})  # type: ignore[attr-defined]
+
+    info = svc.get_cve_info("CVE-2021-44228")
+
+    assert info.id == "CVE-2021-44228"
+    assert info.epss is None
+    assert info.epss_source.status.value == "error"
+    assert info.epss_source.category == "network_error"
+    assert info.epss_source.retryable is True
+    assert info.kev_status is True
+    assert info.kev_source.status.value == "ok"
+    svc._cveorg.is_kev.assert_called_once_with("CVE-2021-44228")  # type: ignore[attr-defined]
+
+
+def test_authoritative_epss_no_score_is_distinct_from_source_failure() -> None:
+    svc = _service(
+        {
+            "state": "PUBLISHED",
+            "vendor": "Apache",
+            "affected_product": "Log4j2",
+            "affected_products": [("Apache", "Log4j2")],
+            "cwe": ["CWE-502"],
+            "base_score": 10.0,
+            "severity": "CRITICAL",
+            "cvss_version": "3.1",
+        },
+        None,
+    )
+
+    info = svc.get_cve_info("CVE-2021-44228")
+
+    assert info.epss is None
+    assert info.epss_source.status.value == "ok"
+    assert info.epss_source.category == "empty"
+    assert info.epss_source.retryable is False
+
+
+def test_dedicated_epss_lookup_does_not_fetch_the_cve_record() -> None:
+    svc = _service({}, None)
+    svc._cveorg.get_cve_record.side_effect = HTTPError("CVE.org unavailable")  # type: ignore[attr-defined]
+    svc._cveorg.get_epss.return_value = 94.35  # type: ignore[attr-defined]
+
+    assert svc.get_epss("cve-2021-44228") == 94.35
+    svc._cveorg.get_epss.assert_called_once_with("CVE-2021-44228")  # type: ignore[attr-defined]
+    svc._cveorg.get_cve_record.assert_not_called()  # type: ignore[attr-defined]
+
+
+def test_dedicated_kev_lookup_does_not_fetch_the_cve_record() -> None:
+    svc = _service({}, None)
+    svc._cveorg.get_cve_record.side_effect = HTTPError("CVE.org unavailable")  # type: ignore[attr-defined]
+    svc._cveorg.is_kev.return_value = (False, None)  # type: ignore[attr-defined]
+
+    kev_status, source = svc.check_kev("cve-2021-44228")
+
+    assert kev_status is False
+    assert source.status.value == "ok"
+    assert source.category == "ok"
+    svc._cveorg.is_kev.assert_called_once_with("CVE-2021-44228")  # type: ignore[attr-defined]
+    svc._cveorg.get_cve_record.assert_not_called()  # type: ignore[attr-defined]
+
+
+def test_dedicated_kev_lookup_preserves_operational_source_health() -> None:
+    svc = _service({}, None)
+    svc._cveorg.is_kev.side_effect = RateLimitError(  # type: ignore[attr-defined]
+        "throttled",
+        status_code=429,
+    )
+
+    kev_status, source = svc.check_kev("CVE-2021-44228")
+
+    assert kev_status is None
+    assert source.status.value == "error"
+    assert source.category == "rate_limited"
+    assert source.retryable is True
+
+
+def test_record_description_is_preferred_without_a_refetch() -> None:
+    svc = _service(
+        {
+            "state": "PUBLISHED",
+            "description": "Already parsed by the primary record fetch",
+            "vendor": "Apache",
+            "affected_product": "Log4j2",
+            "affected_products": [("Apache", "Log4j2")],
+            "cwe": ["CWE-502"],
+            "base_score": 10.0,
+            "severity": "CRITICAL",
+            "cvss_version": "3.1",
+        },
+        None,
+    )
+    svc._cveorg.get_description.side_effect = HTTPError("unavailable")  # type: ignore[attr-defined]
+
+    info = svc.get_cve_info("CVE-2021-44228")
+
+    assert info.description == "Already parsed by the primary record fetch"
+    svc._cveorg.get_description.assert_not_called()  # type: ignore[attr-defined]
+
+
+def test_optional_description_failure_does_not_discard_valid_cve() -> None:
+    svc = _service(
+        {
+            "state": "PUBLISHED",
+            "vendor": "Apache",
+            "affected_product": "Log4j2",
+            "affected_products": [("Apache", "Log4j2")],
+            "cwe": ["CWE-502"],
+            "base_score": 10.0,
+            "severity": "CRITICAL",
+            "cvss_version": "3.1",
+        },
+        None,
+    )
+    svc._cveorg.get_description.side_effect = HTTPError("unavailable")  # type: ignore[attr-defined]
+
+    info = svc.get_cve_info("CVE-2021-44228")
+
+    assert info.id == "CVE-2021-44228"
+    assert info.description is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not-a-cpe",
+        "cpe:",
+        "cpe:9.9:a:apache:log4j",
+        "cpe:2.3:x:apache:log4j",
+        "cpe:2.3:a::log4j",
+        "cpe:/a:apache",
+    ],
+)
+def test_cpe_to_cves_rejects_malformed_cpe(bad: str) -> None:
+    svc = _service({}, None)
+    with pytest.raises(ValidationError):
+        svc.cpe_to_cves(bad)
+    svc._nvd.get_cves_for_cpe.assert_not_called()  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "cpe",
+    ["cpe:2.3:a:apache:log4j:2.0", "cpe:/a:apache:log4j"],
+)
+def test_cpe_to_cves_accepts_supported_forms_and_delegates(cpe: str) -> None:
+    svc = _service({}, None)
+    svc._nvd.get_cves_for_cpe.return_value = ["CVE-2021-44228"]  # type: ignore[attr-defined]
+    assert svc.cpe_to_cves(cpe) == ["CVE-2021-44228"]
+    svc._nvd.get_cves_for_cpe.assert_called_once_with(cpe)  # type: ignore[attr-defined]
+
+
+def test_cpe_to_cves_propagates_upstream_failure() -> None:
+    svc = _service({}, None)
+    svc._nvd.get_cves_for_cpe.side_effect = HTTPError("NVD failed", status_code=500)  # type: ignore[attr-defined]
+    with pytest.raises(HTTPError, match="NVD failed"):
+        svc.cpe_to_cves("cpe:2.3:a:apache:log4j:2.0")
 
 
 # ---------------------------------------------------------------------------

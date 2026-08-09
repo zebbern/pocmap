@@ -15,12 +15,25 @@ Covers three security/correctness invariants added to the MCP layer:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Barrier
+from types import SimpleNamespace
 from typing import Any
 
 import pocmap.mcp_server as mcp_server
+from pocmap.mcp.errors import _format_cve_text
+from pocmap.mcp.resources import get_exploits_resource
 from pocmap.models import Exploit, ExploitSource
-from pocmap.utils.http import NotFoundError, OfflineError, RateLimitError, categorize_exception
+from pocmap.services.exploit_service import ExploitFindResult
+from pocmap.utils.http import (
+    FetchStatus,
+    NotFoundError,
+    OfflineError,
+    RateLimitError,
+    SourceStatus,
+    categorize_exception,
+)
 
 
 def _entry() -> dict[str, Any]:
@@ -76,6 +89,46 @@ def test_build_html_report_escapes_and_neutralizes_urls() -> None:
 
     # A legitimate https URL survives intact.
     assert 'href="https://example.com/safe"' in html_out
+
+
+def test_unknown_kev_is_not_rendered_as_not_in_kev() -> None:
+    entry = _entry()
+    entry["cve_info"]["kev_status"] = None
+
+    html_out = mcp_server._build_html_report(
+        [entry], [], ["CVE-2021-44228"], datetime.now(timezone.utc)
+    )
+    text_out = _format_cve_text(entry["cve_info"])
+
+    assert "KEV: unknown" in text_out
+    assert "KEV: not_in_kev" not in text_out
+    assert "Unknown" in html_out
+    assert "Not in KEV" not in html_out
+
+
+def test_exploit_resource_does_not_claim_empty_when_a_source_failed(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setattr(
+        mcp_server._svc,
+        "find_exploits_with_sources",
+        lambda _cve: {
+            "exploits": [],
+            "sources": [
+                {
+                    "source": "github",
+                    "status": "rate_limited",
+                    "count": 0,
+                    "retryable": True,
+                }
+            ],
+        },
+    )
+
+    result = get_exploits_resource("CVE-2021-44228")
+
+    assert "lookup incomplete" in result
+    assert "No exploits found" not in result
 
 
 def test_build_html_report_escapes_error_rows() -> None:
@@ -216,7 +269,7 @@ def test_check_kev_status_rate_limited_envelope(monkeypatch: Any) -> None:
     def _raise(cve_id: str) -> Any:
         raise RateLimitError("throttled")
 
-    monkeypatch.setattr(mcp_server._svc._cve, "get_cve_info", _raise)
+    monkeypatch.setattr(mcp_server._svc._cve, "check_kev", _raise)
 
     result = mcp_server.check_kev_status("CVE-2021-44228")
     assert result["category"] == "rate_limited"
@@ -229,24 +282,199 @@ def test_check_kev_status_offline_envelope(monkeypatch: Any) -> None:
     def _raise(cve_id: str) -> Any:
         raise OfflineError("offline")
 
-    monkeypatch.setattr(mcp_server._svc._cve, "get_cve_info", _raise)
+    monkeypatch.setattr(mcp_server._svc._cve, "check_kev", _raise)
 
     result = mcp_server.check_kev_status("CVE-2021-44228")
     assert result["category"] == "offline"
     assert "kev_status" not in result
 
 
+def _unknown_kev_info() -> SimpleNamespace:
+    return SimpleNamespace(
+        id="CVE-2021-44228",
+        description="Log4Shell",
+        cvss=None,
+        epss=None,
+        kev_status=None,
+        kev_source={
+            "status": "error",
+            "category": "rate_limited",
+            "retryable": True,
+        },
+        cwes=[],
+        references={},
+        affected_products=[],
+        vendor="Apache",
+        product="Log4j2",
+        publication_date="2021-12-10T00:00:00Z",
+        state="PUBLISHED",
+    )
+
+
+def test_lookup_cve_preserves_unknown_kev_state(monkeypatch: Any) -> None:
+    """Partial CVE data must not normalize ``None`` into a negative KEV verdict."""
+    monkeypatch.setattr(mcp_server._svc._cve, "get_cve_info", lambda _cve: _unknown_kev_info())
+
+    result = mcp_server.lookup_cve("CVE-2021-44228")
+
+    assert result["kev_status"] is None
+    assert result["kev_source"] == {
+        "status": "error",
+        "category": "rate_limited",
+        "retryable": True,
+    }
+    assert all("KEV" not in reason for reason in result["triage"]["reasons"])
+
+
+def test_check_kev_status_returns_unknown_without_negative_guidance(monkeypatch: Any) -> None:
+    info = _unknown_kev_info()
+    monkeypatch.setattr(
+        mcp_server._svc._cve,
+        "check_kev",
+        lambda _cve: (None, info.kev_source),
+    )
+
+    result = mcp_server.check_kev_status("CVE-2021-44228")
+
+    assert result["kev_status"] is None
+    assert result["in_kev_catalog"] is None
+    assert result["available"] is False
+    assert result["source"]["category"] == "rate_limited"
+    assert "unavailable" in result["recommendation"].lower()
+    assert "not in kev" not in result["recommendation"].lower()
+
+
+def test_adapter_check_kev_uses_the_dedicated_cisa_lookup() -> None:
+    def unexpected_cve_lookup(_cve_id: str) -> SimpleNamespace:
+        raise AssertionError("dedicated KEV lookup must not fetch a CVE record")
+
+    adapter = mcp_server.ServiceAdapter.__new__(mcp_server.ServiceAdapter)
+    adapter._cve = SimpleNamespace(  # type: ignore[attr-defined]
+        get_cve_info=unexpected_cve_lookup,
+        check_kev=lambda _cve_id: (
+            False,
+            {"status": "ok", "category": "ok", "retryable": False},
+        ),
+    )
+
+    assert adapter.check_kev("CVE-2021-44228") == {
+        "kev_status": False,
+        "source": {"status": "ok", "category": "ok", "retryable": False},
+    }
+
+
+def test_recent_normalizer_preserves_unknown_poc() -> None:
+    normalized = mcp_server.ServiceAdapter._normalize_recent_result({
+        "cve_info": {"id": "CVE-2024-0001"},
+        "has_poc": None,
+        "poc_sources": [],
+    })
+
+    assert normalized["has_poc"] is None
+
+
 def test_get_epss_score_offline_envelope(monkeypatch: Any) -> None:
     def _raise(cve_id: str) -> Any:
         raise OfflineError("offline")
 
-    monkeypatch.setattr(mcp_server._svc._cve, "get_cve_info", _raise)
+    monkeypatch.setattr(mcp_server._svc._cve, "get_epss", _raise)
 
     result = mcp_server.get_epss_score("CVE-2021-44228")
     assert result["category"] == "offline"
     assert result["retryable"] is False
     # A cache miss must NOT be reported as "no EPSS data".
     assert "available" not in result
+
+
+def test_bug_bounty_rate_limit_is_not_an_empty_success(monkeypatch: Any) -> None:
+    def _raise(_cve_id: str) -> Any:
+        raise RateLimitError("throttled", status_code=429)
+
+    monkeypatch.setattr(mcp_server._svc._bb, "find_reports_with_status", _raise)
+
+    result = mcp_server.find_bug_bounty_reports("CVE-2021-44228")
+
+    assert result["category"] == "rate_limited"
+    assert "total_count" not in result
+
+
+def test_lab_rate_limit_is_not_an_empty_success(monkeypatch: Any) -> None:
+    def _raise(_cve_id: str) -> Any:
+        raise RateLimitError("throttled", status_code=429)
+
+    monkeypatch.setattr(mcp_server._svc._lab, "find_labs_with_status", _raise)
+
+    result = mcp_server.find_practice_labs("CVE-2021-44228")
+
+    assert result["category"] == "rate_limited"
+    assert "total_count" not in result
+
+
+def test_vulhub_rate_limit_is_not_a_not_found_result(monkeypatch: Any) -> None:
+    def _raise(_cve_id: str) -> Any:
+        raise RateLimitError("throttled", status_code=429)
+
+    monkeypatch.setattr(mcp_server._svc._lab, "find_labs_with_status", _raise)
+
+    result = mcp_server.find_vulhub_docker("CVE-2021-44228")
+
+    assert result["category"] == "rate_limited"
+    assert "found" not in result
+
+
+def test_recent_filter_stats_are_bound_to_their_request() -> None:
+    """Overlapping MCP calls must not read a singleton service's last-call state."""
+
+    class _ConcurrentRecent:
+        def __init__(self) -> None:
+            self.last_filter_stats: dict[str, str] = {}
+            self._barrier = Barrier(2)
+
+        def find_recent_cves(self, *, since: str, **_kwargs: object) -> list[object]:
+            self.last_filter_stats = {"request": since}
+            self._barrier.wait(timeout=5)
+            return []
+
+        def find_recent_cves_with_stats(
+            self, *, since: str, **_kwargs: object
+        ) -> SimpleNamespace:
+            return SimpleNamespace(results=[], filter_stats={"request": since})
+
+    adapter = mcp_server.ServiceAdapter.__new__(mcp_server.ServiceAdapter)
+    adapter._recent = _ConcurrentRecent()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {
+            window: pool.submit(adapter.find_recent_exploits, since=window)
+            for window in ("1h", "24h")
+        }
+        outputs = {window: future.result(timeout=5) for window, future in futures.items()}
+
+    assert outputs["1h"]["filter_stats"] == {"request": "1h"}
+    assert outputs["24h"]["filter_stats"] == {"request": "24h"}
+
+
+def test_recent_operational_failure_uses_the_standard_error_envelope(
+    monkeypatch: Any,
+) -> None:
+    """An unavailable feed must not look like a successful empty recent query."""
+
+    def _raise(**_kwargs: object) -> None:
+        raise RateLimitError("NVD throttled", status_code=429)
+
+    monkeypatch.setattr(
+        mcp_server._svc._recent,
+        "find_recent_cves_with_stats",
+        _raise,
+    )
+
+    result = mcp_server.find_recent_exploits(since="24h")
+
+    assert result["category"] == "rate_limited"
+    assert result["retryable"] is True
+    assert result["error_type"] == "RateLimitError"
+    assert "success" not in result
+    assert "total" not in result
 
 
 # ---------------------------------------------------------------------------
@@ -268,7 +496,18 @@ def test_db_exploit_tools_are_not_shadowed_by_earlier_sources(
         Exploit(source=ExploitSource.NUCLEI, url="https://nuc", title="nuclei tpl"),
     ]
     adapter = mcp_server.ServiceAdapter()
-    monkeypatch.setattr(adapter._exploit, "find_db_exploits", lambda cve_id: fake)
+    monkeypatch.setattr(
+        adapter._exploit,
+        "find_db_exploits_with_status",
+        lambda cve_id: ExploitFindResult(
+            exploits=fake,
+            sources=[
+                SourceStatus("metasploit", FetchStatus.OK, 1),
+                SourceStatus("exploitdb", FetchStatus.OK, 1),
+                SourceStatus("nuclei", FetchStatus.OK, 1),
+            ],
+        ),
+    )
 
     cve = "CVE-2021-44228"
     assert (adapter.find_metasploit_module(cve) or {}).get("title") == "msf module"
@@ -281,7 +520,18 @@ def test_db_exploit_tools_return_none_when_their_source_is_absent(
 ) -> None:
     fake = [Exploit(source=ExploitSource.METASPLOIT, url="https://msf", title="msf")]
     adapter = mcp_server.ServiceAdapter()
-    monkeypatch.setattr(adapter._exploit, "find_db_exploits", lambda cve_id: fake)
+    monkeypatch.setattr(
+        adapter._exploit,
+        "find_db_exploits_with_status",
+        lambda cve_id: ExploitFindResult(
+            exploits=fake,
+            sources=[
+                SourceStatus("metasploit", FetchStatus.OK, 1),
+                SourceStatus("exploitdb", FetchStatus.EMPTY),
+                SourceStatus("nuclei", FetchStatus.EMPTY),
+            ],
+        ),
+    )
 
     assert adapter.find_exploitdb_entry("CVE-2021-44228") is None
     assert adapter.find_nuclei_template("CVE-2021-44228") is None

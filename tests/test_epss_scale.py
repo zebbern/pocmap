@@ -44,9 +44,21 @@ def test_normalize_scales_high_epss():
 
 
 def test_normalize_epss_none_stays_none():
-    info = SimpleNamespace(epss=None)
+    info = SimpleNamespace(
+        epss=None,
+        epss_source={
+            "status": "error",
+            "category": "rate_limited",
+            "retryable": True,
+        },
+    )
     out = mcp_server.ServiceAdapter._normalize_cve_info(info)
     assert out["epss_score"] is None
+    assert out["epss_source"] == {
+        "status": "error",
+        "category": "rate_limited",
+        "retryable": True,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -78,9 +90,13 @@ def test_normalize_rounds_away_float_noise():
 
 def test_get_epss_rounds_away_float_noise(monkeypatch):
     """``get_epss_score`` divides on a separate path and must round identically."""
+    def unexpected_cve_lookup(_cve_id: str) -> SimpleNamespace:
+        raise AssertionError("dedicated EPSS lookup must not fetch a CVE record")
+
     adapter = mcp_server.ServiceAdapter.__new__(mcp_server.ServiceAdapter)
     adapter._cve = SimpleNamespace(  # type: ignore[attr-defined]
-        get_cve_info=lambda _cve_id: SimpleNamespace(epss=99.99)
+        get_cve_info=unexpected_cve_lookup,
+        get_epss=lambda _cve_id: 99.99,
     )
     assert adapter.get_epss("CVE-2021-44228") == 0.9999
 

@@ -1,6 +1,6 @@
 {
   "name": "PocMap",
-  "version": "2.6.7",
+  "version": "2.9.0",
   "description": "MCP Server for CVE lookup, exploit discovery, and vulnerability reporting. Enables AI agents to search for CVE details, find PoCs from GitHub/Metasploit/ExploitDB/Nuclei, discover bug bounty reports, find CTF labs, and generate vulnerability reports.",
   "author": "PocMap Team",
   "license": "MIT",
@@ -34,13 +34,14 @@
       "command": "pocmap-mcp",
       "args": [
         "--transport",
-        "sse"
+        "sse",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000"
       ],
       "description": "SSE transport for remote access and browser-based clients",
-      "env": {
-        "POCMAP_HOST": "127.0.0.1",
-        "POCMAP_PORT": "8000"
-      }
+      "env": {}
     }
   },
   "claude_desktop": {
@@ -56,17 +57,17 @@
     "cve://{cve_id}": {
       "name": "cve_info",
       "mime_type": "text/plain",
-      "description": "Full CVE information including description, CVSS scores, EPSS, KEV status, CWEs, references, and affected vendor/product"
+      "description": "Full CVE information including description, CVSS scores, EPSS and KEV source health, CWEs, references, and affected vendor/product"
     },
     "exploits://{cve_id}": {
       "name": "cve_exploits",
       "mime_type": "text/plain",
-      "description": "Complete list of available exploits and PoCs for a CVE from all sources (GitHub, Metasploit, ExploitDB, Nuclei)"
+      "description": "Exploit and PoC results for a CVE from GitHub, Metasploit, ExploitDB, and Nuclei, with explicit source health when a lookup is incomplete"
     },
     "report://{cve_id}": {
       "name": "cve_report",
       "mime_type": "application/json",
-      "description": "Generated vulnerability report for a CVE including CVE info, exploits, labs, and bug bounty reports"
+      "description": "Generated vulnerability report for a CVE including CVE info, exploits, labs, bug bounty reports, and per-source health"
     }
   },
   "tools": {
@@ -75,7 +76,7 @@
       "input_schema": {
         "cve_id": "string - The CVE identifier (e.g. 'CVE-2021-44228')"
       },
-      "output_schema": "object - Normalized CVE details (id, cvss.score, epss_score 0-1, kev_status, ...)"
+      "output_schema": "object - Normalized CVE details (id, cvss.score, epss_score 0-1|null, epss_source:{status,category,retryable,...}, kev_status:boolean|null, kev_source:{status,category,retryable,...}, ...)"
     },
     "get_epss_score": {
       "description": "Get the EPSS probability score for a CVE",
@@ -89,7 +90,7 @@
       "input_schema": {
         "cve_id": "string - The CVE identifier"
       },
-      "output_schema": "object - {cve_id, kev_status, in_kev_catalog, description, recommendation}"
+      "output_schema": "object - {cve_id, kev_status:boolean|null, in_kev_catalog:boolean|null, available:boolean, source:{status,category,retryable,...}, description, recommendation}; null means CISA KEV was unavailable, not a negative"
     },
     "get_attack_techniques": {
       "description": "MITRE ATT&CK techniques a CVE maps to, curated by the Center for Threat-Informed Defense over the CISA KEV catalogue. Read mapping_type: exploitation_technique is how the CVE itself is exploited; primary_impact/secondary_impact are what follows. Most CVEs have no curated mapping, so total_count 0 means 'no mapping exists', NOT 'harmless'.",
@@ -118,9 +119,9 @@
       "description": "Find a Metasploit module for a CVE",
       "input_schema": {
         "cve_id": "string - The CVE identifier",
-        "limit": "integer - How many entries OF THAT SOURCE to consider (1-10, default: 1); at most one is returned"
+        "limit": "integer - Max modules returned for this source (1-10, default: 1)"
       },
-      "output_schema": "object - {cve_id, found, module|null, note}"
+      "output_schema": "object - {cve_id, found, module|null (best-ranked), modules[], total_count, note}"
     },
     "find_exploitdb_entry": {
       "description": "Find an ExploitDB entry for a CVE",
@@ -143,21 +144,21 @@
       "input_schema": {
         "cve_id": "string - The CVE identifier"
       },
-      "output_schema": "object - {cve_id, total_count, reports[]}"
+      "output_schema": "object - {cve_id, total_count, reports[{source,url,title,has_poc:boolean|null}], sources[{source,status,count,retryable,...}]}"
     },
     "find_practice_labs": {
       "description": "Find CTF labs and practice environments for a CVE",
       "input_schema": {
         "cve_id": "string - The CVE identifier"
       },
-      "output_schema": "object - {cve_id, total_count, labs[]}"
+      "output_schema": "object - {cve_id, total_count, labs[], sources[{source,status,count,retryable,...}]}"
     },
     "find_vulhub_docker": {
       "description": "Find a Vulhub Docker environment for a CVE",
       "input_schema": {
         "cve_id": "string - The CVE identifier"
       },
-      "output_schema": "object - {cve_id, found, url|null, setup_instructions?}"
+      "output_schema": "object - {cve_id, found, url|null, setup_instructions?, sources[{source,status,count,retryable,...}]}; operational failure is an error envelope, not found:false"
     },
     "cve_to_cpe": {
       "description": "Convert a CVE to its associated CPEs",
@@ -169,21 +170,29 @@
     "cpe_to_cve": {
       "description": "Convert a CPE to its associated CVEs",
       "input_schema": {
-        "cpe": "string - CPE 2.3 URI or simplified product identifier"
+        "cpe": "string - CPE 2.3 or 2.2 URI"
       },
       "output_schema": "object - {cpe, total_count, cve_ids[]}"
     },
     "generate_json_report": {
       "description": "Generate a comprehensive JSON vulnerability report for one or more CVEs",
       "input_schema": {
-        "cve_ids": "string - Comma-separated list of CVE identifiers"
+        "cve_ids": "string - Comma-separated list of CVE identifiers",
+        "include_github": "boolean - Include GitHub PoCs (default: true)",
+        "max_github": "integer - Max ranked GitHub repos retained per CVE (default: 15)",
+        "min_trust_score": "number - Drop exploits below this trust score (default: 0)",
+        "include_index_repos": "boolean - Keep repository indexes/awesome-lists (default: false)"
       },
-      "output_schema": "object - {generated_at, total_*, entries[{cve_info,exploits,labs,bb_reports,sources}], errors[]}"
+      "output_schema": "object - {generated_at, total_*, entries[{cve_info,exploits,labs,bb_reports,triage,exploit_trim,sources[{source,status,count,retryable,...}] (including cisa_kev)}], errors[]}"
     },
     "generate_html_report": {
       "description": "Generate a comprehensive HTML vulnerability report for one or more CVEs",
       "input_schema": {
-        "cve_ids": "string - Comma-separated list of CVE identifiers"
+        "cve_ids": "string - Comma-separated list of CVE identifiers",
+        "include_github": "boolean - Include GitHub PoCs (default: true)",
+        "max_github": "integer - Max ranked GitHub repos retained per CVE (default: 15)",
+        "min_trust_score": "number - Drop exploits below this trust score (default: 0)",
+        "include_index_repos": "boolean - Keep repository indexes/awesome-lists (default: false)"
       },
       "output_schema": "object - {format:html, content, cve_count, status}"
     },
@@ -195,7 +204,7 @@
         "vendor": "string - Optional vendor name for disambiguation",
         "limit": "integer - Max CVEs to analyze (default: 50)"
       },
-      "output_schema": "object - {confirmed_affected, possibly_affected, not_enough_data, search_sources, matched_cpes, summary}"
+      "output_schema": "object - {confirmed_affected, possibly_affected, not_enough_data, search_sources, matched_cpes, summary, why_empty}"
     },
     "discover_package_cves": {
       "description": "Find vulnerabilities in a software PACKAGE (a dependency) and the exact releases that fix them. Use for lockfiles/SBOMs (requirements.txt, package.json, pom.xml, go.mod, Gemfile, Cargo.toml). The only pocmap tool returning fixed versions; it cannot answer questions about deployed products like nginx or Confluence (use discover_product_cves). Backed by OSV.dev (no API key) and enriched with EPSS + CISA KEV, ranked KEV > EPSS > CVSS.",
@@ -205,7 +214,7 @@
         "version": "string - installed version, e.g. '3.2.0' (optional but strongly recommended)",
         "limit": "integer - max advisories to return, 1-500 (default 50)"
       },
-      "output_schema": "object - Package advisories with fixed versions, EPSS/KEV enrichment"
+      "output_schema": "object - {ecosystem, package, version, search_sources[], vulnerabilities[{..., fixed_versions[], epss_score, kev_status:boolean|null}]}; null KEV or absent cisa_kev means the catalogue was unavailable/not queried, not a negative"
     },
     "find_recent_exploits": {
       "description": "Discover recently published CVEs with exploit intelligence and filters",
@@ -220,7 +229,7 @@
         "sort": "string - Sort by cve_date, severity, or epss",
         "limit": "integer - Max results (default: 50)"
       },
-      "output_schema": "object - {success, total, query, cves[{cve_info (normalized), has_poc, poc_sources, discovered_at}]}"
+      "output_schema": "object - {success, total, query, filter_stats{...,complete:boolean,sources[{source,status,count,retryable,...}],poc_check{ok,empty,error,rate_limited,unknown}}, cves[{cve_info (normalized, with triage), has_poc:boolean|null, poc_sources, discovered_at}]}; null has_poc or complete:false means source checks were inconclusive/partial, not a negative"
     },
     "get_cve_assessment_playbook": {
       "description": "Retrieve the structured CVE assessment playbook",
@@ -267,8 +276,8 @@
     "packages": [
       "pocmap[server]",
       "mcp>=2.0,<3",
-      "pydantic>=2.0.0"
+      "pydantic>=2.4.0"
     ],
-    "install": "pip install \"pocmap[server]\"  # or: uvx --from pocmap[server] pocmap-mcp"
+    "install": "pip install \"pocmap[server]\"  # or: uvx --from 'pocmap[server]' pocmap-mcp"
   }
 }

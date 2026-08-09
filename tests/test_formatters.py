@@ -140,3 +140,14 @@ def test_recent_cves_table_renders_with_na_fallback() -> None:
     assert "CVE-2021-44228" in text
     assert "N/A" in text
     assert "UNKNOWN" in text
+
+
+def test_recent_cves_table_renders_unknown_poc() -> None:
+    result = RecentExploitResult(
+        cve_info=CVEInfo(id="CVE-2024-0001"),
+        has_poc=None,
+    )
+
+    text = _render_text(format_recent_cves_table([result]))
+
+    assert "Unknown" in text

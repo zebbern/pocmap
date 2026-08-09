@@ -23,6 +23,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -43,7 +44,7 @@ def _vuln(
     severity: Severity = Severity.CRITICAL,
     score: float | None = 10.0,
     fixed: list[str] | None = None,
-    kev: bool = True,
+    kev: bool | None = True,
     epss: float | None = 99.99,
 ) -> PackageVulnerability:
     return PackageVulnerability(
@@ -268,6 +269,30 @@ def test_unsafe_output_path_fails_before_anything_reaches_stdout(
     assert "vulnerabilities" not in result.stdout
 
 
+def test_output_directory_is_rejected_before_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called = False
+
+    def _discover(self: PackageService, **kw: object) -> PackageDiscoveryResult:
+        nonlocal called
+        called = True
+        return _result(_vuln())
+
+    monkeypatch.setattr(PackageService, "discover_package", _discover)
+    (tmp_path / "out").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(
+        app,
+        [*ARGS, "--format", "json", "--output", "out"],
+    )
+
+    assert result.exit_code == ExitCode.INVALID_INPUT
+    assert called is False
+    assert "directory" in result.stdout.lower()
+
+
 def test_truncation_is_reported_rather_than_hidden(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -310,6 +335,20 @@ def test_mcp_tool_returns_the_documented_shape(monkeypatch: pytest.MonkeyPatch) 
     # epss_score is 0.0-1.0 on the wire to match every other MCP tool.
     assert vuln["epss_score"] == pytest.approx(0.9999)
     assert vuln["fixed_versions"] == ["2.15.0", "2.12.2"]
+
+
+def test_mcp_tool_preserves_unknown_kev_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pocmap.mcp_server import discover_package_cves
+
+    monkeypatch.setattr(
+        PackageService,
+        "discover_package",
+        lambda self, **kw: _result(_vuln(kev=None)),
+    )
+
+    data = discover_package_cves("Maven", "org.apache.logging.log4j:log4j-core")
+
+    assert data["vulnerabilities"][0]["kev_status"] is None
 
 
 def test_mcp_tool_reports_a_rejected_query_as_invalid_input(

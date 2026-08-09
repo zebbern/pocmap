@@ -78,7 +78,8 @@ def discover_product_cves(
         "like nginx, Confluence or FortiOS — use discover_product_cves for those. "
         "Backed by OSV.dev (no API key, no NVD rate limit) and enriched with EPSS and CISA "
         "KEV, so results are ranked by real-world exploitation risk: KEV first, then EPSS, "
-        "then CVSS. "
+        "then CVSS. KEV status is nullable: null, or absence of cisa_kev from search_sources, "
+        "means the catalogue was unavailable or not queried rather than a negative. "
         "Always pass 'version' when the user knows it — OSV then returns only advisories "
         "that genuinely apply to that release instead of every one ever filed. "
         "Ecosystem is case-insensitive here ('pypi' works) and Maven names need the full "
@@ -109,8 +110,11 @@ def discover_package_cves(
         JSON string with ecosystem, package, version, total_found, fixable_count,
         unfixed_count, search_sources, and a 'vulnerabilities' list ranked
         highest-risk first. Each entry has id, cve_ids, aliases, summary,
-        severity, cvss_score, cvss_vector, epss_score (0.0-1.0), kev_status,
+        severity, cvss_score, cvss_vector, epss_score (0.0-1.0), nullable
+        kev_status,
         fixed_versions, introduced_versions, has_fix, withdrawn, published, url.
+        A null kev_status, or absence of cisa_kev from search_sources, means
+        the catalogue was unavailable or not queried rather than a negative.
         An empty list means OSV knows of nothing affecting this coordinate — it
         cannot distinguish that from an unknown package, so check the spelling
         before reporting a dependency as clean.

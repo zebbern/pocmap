@@ -46,16 +46,19 @@ from pocmap.models import (
     RecentExploitResult,
     ReportEntry,
     Severity,
+    SourceHealth,
+    SourceHealthStatus,
 )
-from pocmap.services.bb_service import BugBountyService
+from pocmap.services.bb_service import BugBountyFindResult, BugBountyService
 from pocmap.services.cve_service import CVEService
-from pocmap.services.exploit_service import ExploitService
-from pocmap.services.lab_service import LabService
-from pocmap.services.recent_service import RecentService
+from pocmap.services.exploit_service import ExploitFindResult, ExploitService
+from pocmap.services.lab_service import LabFindResult, LabService
+from pocmap.services.product_service import ProductDiscoveryService
+from pocmap.services.recent_service import RecentFindResult, RecentService
 from pocmap.services.report_service import ReportService
 from pocmap.utils.cache import HTTPCache
 from pocmap.utils.exit_codes import ExitCode
-from pocmap.utils.http import NotFoundError, RateLimitError
+from pocmap.utils.http import FetchStatus, NotFoundError, RateLimitError, SourceStatus
 
 runner = CliRunner()
 
@@ -73,7 +76,7 @@ def _cve(
     severity: Severity = Severity.CRITICAL,
     score: float | None = 9.8,
     epss: float | None = 42.0,
-    kev: bool = False,
+    kev: bool | None = False,
 ) -> CVEInfo:
     return CVEInfo(
         id=cve_id,
@@ -87,12 +90,17 @@ def _cve(
     )
 
 
-def _entry(cve: CVEInfo, *, exploits: int = 0) -> ReportEntry:
+def _entry(
+    cve: CVEInfo,
+    *,
+    exploits: int = 0,
+    sources: list[dict[str, object]] | None = None,
+) -> ReportEntry:
     exs = [
         Exploit(source=ExploitSource.GITHUB, url=f"https://github.com/x/poc{i}")
         for i in range(exploits)
     ]
-    return ReportEntry(cve_info=cve, exploits=exs)
+    return ReportEntry(cve_info=cve, exploits=exs, sources=sources or [])
 
 
 def _multi(entries: list[ReportEntry]) -> MultiReport:
@@ -201,6 +209,116 @@ def test_bulk_fail_on_epss_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
         app, ["bulk", "-", "--format", "json", "--fail-on", "epss>=50"], input="x\n"
     )
     assert hit.exit_code == ExitCode.POLICY_FAIL
+
+
+@pytest.mark.parametrize(
+    ("policy", "cve"),
+    [
+        ("kev", _cve("CVE-2024-0001", kev=None)),
+        ("epss>=50", _cve("CVE-2024-0001", epss=None)),
+    ],
+)
+def test_bulk_fail_on_unknown_enrichment_is_upstream_error(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    cve: CVEInfo,
+) -> None:
+    monkeypatch.setattr(
+        ReportService,
+        "generate_bulk_report",
+        lambda self, ids: _multi([_entry(cve)]),
+    )
+
+    result = runner.invoke(
+        app,
+        ["bulk", "-", "--format", "json", "--fail-on", policy],
+        input="x\n",
+    )
+
+    assert result.exit_code == ExitCode.UPSTREAM_ERROR
+    payload = json.loads(result.stdout)
+    assert payload["category"] == "upstream_error"
+    assert "cannot be evaluated" in payload["error"]
+
+
+def test_bulk_operational_lookup_failure_is_upstream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(self: ReportService, ids: list[str]) -> MultiReport:
+        raise http_mod.HTTPError("NVD unavailable", status_code=503)
+
+    monkeypatch.setattr(ReportService, "generate_bulk_report", fail)
+
+    result = runner.invoke(
+        app, ["bulk", "-", "--format", "json"], input="CVE-2024-0001\n"
+    )
+
+    assert result.exit_code == ExitCode.UPSTREAM_ERROR
+    assert json.loads(result.stdout)["category"] == "upstream_error"
+
+
+def test_bulk_machine_output_preserves_degraded_source_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = _entry(
+        _cve("CVE-2024-0001"),
+        sources=[
+            {
+                "source": "github",
+                "status": "error",
+                "count": 0,
+                "retryable": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ReportService,
+        "generate_bulk_report",
+        lambda self, ids: _multi([entry]),
+    )
+
+    json_result = runner.invoke(app, ["bulk", "-", "--format", "json"], input="x\n")
+    sarif_result = runner.invoke(
+        app, ["bulk", "-", "--format", "sarif"], input="x\n"
+    )
+
+    payload = json.loads(json_result.stdout)
+    assert payload["complete"] is False
+    assert payload["cves"][0]["complete"] is False
+    assert payload["cves"][0]["exploit_count"] is None
+    assert payload["cves"][0]["sources"][0]["source"] == "github"
+    properties = json.loads(sarif_result.stdout)["runs"][0]["results"][0]["properties"]
+    assert properties["exploit_count"] is None
+    assert properties["discovery_complete"] is False
+    assert properties["degraded_sources"] == ["github"]
+
+
+@pytest.mark.parametrize("source_name", ["cisa_kev", "epss"])
+def test_bulk_enrichment_outage_does_not_make_exploit_count_unknown(
+    monkeypatch: pytest.MonkeyPatch, source_name: str,
+) -> None:
+    entry = _entry(
+        _cve("CVE-2024-0001", kev=None),
+        sources=[
+            {
+                "source": source_name,
+                "status": "error",
+                "count": 0,
+                "retryable": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ReportService,
+        "generate_bulk_report",
+        lambda self, ids: _multi([entry]),
+    )
+
+    result = runner.invoke(app, ["bulk", "-", "--format", "json"], input="x\n")
+
+    payload = json.loads(result.stdout)
+    assert payload["complete"] is False
+    assert payload["cves"][0]["exploit_count"] == 0
 
 
 def test_bulk_fail_on_high_matches_critical(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -351,9 +469,95 @@ def temp_snapshot_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _recent(cve: CVEInfo, *, has_poc: bool = False) -> RecentExploitResult:
-    sources = [ExploitSource.GITHUB] if has_poc else []
+def _recent(cve: CVEInfo, *, has_poc: bool | None = False) -> RecentExploitResult:
+    sources = [ExploitSource.GITHUB] if has_poc is True else []
     return RecentExploitResult(cve_info=cve, has_poc=has_poc, poc_sources=sources)
+
+
+def _recent_result(
+    results: list[RecentExploitResult],
+    *,
+    unknown: int = 0,
+    sources: list[dict[str, object]] | None = None,
+    complete: bool = True,
+) -> RecentFindResult:
+    return RecentFindResult(
+        results=results,
+        filter_stats={
+            "fetched": len(results),
+            "after_severity": len(results),
+            "after_epss": len(results),
+            "after_poc": len(results),
+            "returned": len(results),
+            "poc_check": {
+                "ok": sum(result.has_poc is True for result in results),
+                "empty": sum(result.has_poc is False for result in results),
+                "error": 0,
+                "rate_limited": 0,
+                "offline": 0,
+                "unknown": unknown,
+            },
+            "sources": sources or [],
+            "complete": complete and unknown == 0,
+        },
+    )
+
+
+def test_latest_exposes_atomic_poc_diagnostics_and_unknown_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recent = _recent(_cve("CVE-2024-0001"), has_poc=None)
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: _recent_result([recent], unknown=1),
+    )
+
+    json_result = runner.invoke(app, ["latest", "--format", "json"])
+    table_result = runner.invoke(app, ["latest"])
+    sarif_result = runner.invoke(app, ["latest", "--format", "sarif"])
+
+    assert json_result.exit_code == ExitCode.OK, json_result.stdout
+    payload = json.loads(json_result.stdout)
+    assert payload["cves"][0]["has_poc"] is None
+    assert payload["filter_stats"]["poc_check"]["unknown"] == 1
+    assert "incomplete" in table_result.stdout.lower()
+    sarif = json.loads(sarif_result.stdout)
+    properties = sarif["runs"][0]["results"][0]["properties"]
+    assert properties["exploit_count"] is None
+
+
+@pytest.mark.parametrize(
+    ("args", "service", "method"),
+    [
+        (["latest"], RecentService, "find_recent_cves_with_stats"),
+        (["discover", "nginx"], ProductDiscoveryService, "discover_by_product"),
+    ],
+    ids=["latest", "discover"],
+)
+def test_file_output_commands_reject_directory_before_query(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    service: type[object],
+    method: str,
+) -> None:
+    called = False
+
+    def _query(*_args: object, **_kwargs: object) -> object:
+        nonlocal called
+        called = True
+        raise AssertionError("query should not run for an invalid output target")
+
+    monkeypatch.setattr(service, method, _query)
+    (tmp_path / "out").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, [*args, "--format", "json", "--output", "out"])
+
+    assert result.exit_code == ExitCode.INVALID_INPUT
+    assert called is False
+    assert "directory" in result.stdout.lower()
 
 
 def test_latest_diff_first_run_all_added(
@@ -362,11 +566,11 @@ def test_latest_diff_first_run_all_added(
     """First ``latest --diff`` run has no baseline -> everything is 'added'."""
     monkeypatch.setattr(
         RecentService,
-        "find_recent_cves",
-        lambda self, **kw: [
+        "find_recent_cves_with_stats",
+        lambda self, **kw: _recent_result([
             _recent(_cve("CVE-2024-0001")),
             _recent(_cve("CVE-2024-0002")),
-        ],
+        ]),
     )
     result = runner.invoke(app, ["latest", "--diff", "--format", "json"])
     assert result.exit_code == ExitCode.OK, result.stdout
@@ -384,11 +588,11 @@ def test_latest_diff_second_run_shows_change(
     # Run 1: baseline (CVE-2024-0001 NOT in KEV).
     monkeypatch.setattr(
         RecentService,
-        "find_recent_cves",
-        lambda self, **kw: [
+        "find_recent_cves_with_stats",
+        lambda self, **kw: _recent_result([
             _recent(_cve("CVE-2024-0001", kev=False)),
             _recent(_cve("CVE-2024-0002")),
-        ],
+        ]),
     )
     first = runner.invoke(app, ["latest", "--diff", "--format", "json"])
     assert first.exit_code == ExitCode.OK, first.stdout
@@ -401,8 +605,10 @@ def test_latest_diff_second_run_shows_change(
     # CVE-2024-0002 drops out entirely.
     monkeypatch.setattr(
         RecentService,
-        "find_recent_cves",
-        lambda self, **kw: [_recent(_cve("CVE-2024-0001", kev=True))],
+        "find_recent_cves_with_stats",
+        lambda self, **kw: _recent_result([
+            _recent(_cve("CVE-2024-0001", kev=True))
+        ]),
     )
     second = runner.invoke(app, ["latest", "--diff", "--format", "json"])
     assert second.exit_code == ExitCode.OK, second.stdout
@@ -421,8 +627,8 @@ def test_latest_diff_no_changes_second_run(
     """Two identical runs -> an empty diff (nothing added/removed/changed)."""
     monkeypatch.setattr(
         RecentService,
-        "find_recent_cves",
-        lambda self, **kw: [_recent(_cve("CVE-2024-0001"))],
+        "find_recent_cves_with_stats",
+        lambda self, **kw: _recent_result([_recent(_cve("CVE-2024-0001"))]),
     )
     runner.invoke(app, ["latest", "--diff", "--format", "json"])
     second = runner.invoke(app, ["latest", "--diff", "--format", "json"])
@@ -440,13 +646,201 @@ def test_latest_diff_table_render(
     """The default (table) --diff render shows a human 'changes since' view."""
     monkeypatch.setattr(
         RecentService,
-        "find_recent_cves",
-        lambda self, **kw: [_recent(_cve("CVE-2024-0001"))],
+        "find_recent_cves_with_stats",
+        lambda self, **kw: _recent_result([_recent(_cve("CVE-2024-0001"))]),
     )
     result = runner.invoke(app, ["latest", "--diff"])
     assert result.exit_code == ExitCode.OK, result.stdout
     assert "changes since last run" in result.stdout
     assert "CVE-2024-0001" in result.stdout
+
+
+def test_latest_partial_nvd_refuses_diff_without_touching_snapshot(
+    temp_snapshot_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    healthy = _recent_result([_recent(_cve("CVE-2024-0001"))])
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: healthy,
+    )
+    first = runner.invoke(app, ["latest", "--diff", "--format", "json"])
+    assert first.exit_code == ExitCode.OK
+    before = sorted(
+        (path.relative_to(temp_snapshot_dir), path.read_bytes())
+        for path in temp_snapshot_dir.rglob("*")
+        if path.is_file()
+    )
+
+    partial = _recent_result(
+        [_recent(_cve("CVE-2024-0002"))],
+        sources=[
+            {
+                "source": "nvd",
+                "status": "error",
+                "count": 1,
+                "retryable": True,
+            }
+        ],
+        complete=False,
+    )
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: partial,
+    )
+
+    second = runner.invoke(app, ["latest", "--diff", "--format", "json"])
+    after = sorted(
+        (path.relative_to(temp_snapshot_dir), path.read_bytes())
+        for path in temp_snapshot_dir.rglob("*")
+        if path.is_file()
+    )
+
+    assert second.exit_code == ExitCode.UPSTREAM_ERROR
+    assert "refusing --diff" in json.loads(second.stdout)["error"]
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("sources", "unknown"),
+    [
+        (
+            [
+                {
+                    "source": "epss",
+                    "status": "error",
+                    "count": 0,
+                    "retryable": True,
+                }
+            ],
+            0,
+        ),
+        ([], 1),
+    ],
+    ids=["non-nvd-source", "poc-unknown"],
+)
+def test_latest_any_incomplete_result_refuses_diff_without_overwriting_baseline(
+    temp_snapshot_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sources: list[dict[str, object]],
+    unknown: int,
+) -> None:
+    healthy = _recent_result([_recent(_cve("CVE-2024-0001"))])
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: healthy,
+    )
+    first = runner.invoke(app, ["latest", "--diff", "--format", "json"])
+    assert first.exit_code == ExitCode.OK, first.stdout
+    before = sorted(
+        (path.relative_to(temp_snapshot_dir), path.read_bytes())
+        for path in temp_snapshot_dir.rglob("*")
+        if path.is_file()
+    )
+
+    incomplete = _recent_result(
+        [_recent(_cve("CVE-2024-0002"), has_poc=None if unknown else False)],
+        unknown=unknown,
+        sources=sources,
+        complete=False,
+    )
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: incomplete,
+    )
+
+    second = runner.invoke(app, ["latest", "--diff", "--format", "json"])
+    after = sorted(
+        (path.relative_to(temp_snapshot_dir), path.read_bytes())
+        for path in temp_snapshot_dir.rglob("*")
+        if path.is_file()
+    )
+
+    assert second.exit_code == ExitCode.UPSTREAM_ERROR
+    assert "refusing --diff" in json.loads(second.stdout)["error"]
+    assert after == before
+
+
+def test_latest_incomplete_first_diff_does_not_create_baseline(
+    temp_snapshot_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incomplete = _recent_result(
+        [_recent(_cve("CVE-2024-0001"), has_poc=None)],
+        unknown=1,
+        complete=False,
+    )
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: incomplete,
+    )
+
+    result = runner.invoke(app, ["latest", "--diff", "--format", "json"])
+
+    assert result.exit_code == ExitCode.UPSTREAM_ERROR
+    assert "refusing --diff" in json.loads(result.stdout)["error"]
+    assert not any(path.is_file() for path in temp_snapshot_dir.rglob("*"))
+
+
+def test_latest_table_warns_when_non_poc_source_is_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    partial = _recent_result(
+        [_recent(_cve("CVE-2024-0001"))],
+        sources=[
+            {
+                "source": "epss",
+                "status": "error",
+                "count": 0,
+                "retryable": True,
+            }
+        ],
+        complete=False,
+    )
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: partial,
+    )
+
+    result = runner.invoke(app, ["latest"])
+
+    assert result.exit_code == ExitCode.OK
+    assert "Recent CVE discovery incomplete" in result.stdout
+    assert "epss (error)" in result.stdout
+
+
+def test_latest_degraded_empty_is_upstream_error_not_no_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    partial = _recent_result(
+        [],
+        sources=[
+            {
+                "source": "nvd",
+                "status": "error",
+                "count": 0,
+                "retryable": True,
+            }
+        ],
+        complete=False,
+    )
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: partial,
+    )
+
+    result = runner.invoke(app, ["latest"])
+
+    assert result.exit_code == ExitCode.UPSTREAM_ERROR
+    assert "authoritative empty result" in result.stdout
+    assert "No CVEs found" not in result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -485,9 +879,30 @@ def offline_env(
         return _cve("CVE-2021-44228", kev=True)
 
     monkeypatch.setattr(CVEService, "get_cve_info", fake_get_cve_info)
-    monkeypatch.setattr(ExploitService, "find_github_pocs", lambda self, cve: [])
-    monkeypatch.setattr(ExploitService, "find_db_exploits", lambda self, cve: [])
-    monkeypatch.setattr(LabService, "find_labs", lambda self, cve: [])
+    monkeypatch.setattr(
+        ExploitService,
+        "find_github_pocs_with_status",
+        lambda self, cve: ExploitFindResult(
+            exploits=[],
+            sources=[SourceStatus(name="github", status=FetchStatus.EMPTY)],
+        ),
+    )
+    monkeypatch.setattr(
+        ExploitService,
+        "find_db_exploits_with_status",
+        lambda self, cve: ExploitFindResult(
+            exploits=[],
+            sources=[SourceStatus(name="exploitdb", status=FetchStatus.EMPTY)],
+        ),
+    )
+    monkeypatch.setattr(
+        LabService,
+        "find_labs_with_status",
+        lambda self, cve: LabFindResult(
+            labs=[],
+            sources=[SourceStatus(name="vulhub", status=FetchStatus.EMPTY)],
+        ),
+    )
     return cache
 
 
@@ -561,21 +976,168 @@ def test_lookup_json_rate_limited_exits_upstream_error(
 
 
 def test_labs_rate_limited_exits_upstream_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(LabService, "find_labs", _throttle)
+    monkeypatch.setattr(
+        LabService,
+        "find_labs",
+        lambda *_args: pytest.fail("CLI used the legacy silent-empty lab API"),
+    )
+    monkeypatch.setattr(
+        LabService,
+        "find_labs_with_status",
+        lambda *_args: LabFindResult(
+            labs=[],
+            sources=[
+                SourceStatus(
+                    name="vulhub",
+                    status=FetchStatus.RATE_LIMITED,
+                    category="rate_limited",
+                    retryable=True,
+                )
+            ],
+        ),
+    )
     result = runner.invoke(app, ["labs", "CVE-2021-44228"])
     assert result.exit_code == ExitCode.UPSTREAM_ERROR, result.stdout
-    # Handled cleanly into a typer.Exit (SystemExit), not an uncaught RateLimitError.
-    assert not isinstance(result.exception, RateLimitError)
+    assert "No labs found" not in result.stdout
+    assert "incomplete" in result.stdout.lower()
 
 
 def test_bugbounty_rate_limited_exits_upstream_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(BugBountyService, "find_reports", _throttle)
+    monkeypatch.setattr(
+        BugBountyService,
+        "find_reports",
+        lambda *_args: pytest.fail("CLI used the legacy silent-empty report API"),
+    )
+    monkeypatch.setattr(
+        BugBountyService,
+        "find_reports_with_status",
+        lambda *_args: BugBountyFindResult(
+            reports=[],
+            sources=[
+                SourceStatus(
+                    name="hackerone",
+                    status=FetchStatus.RATE_LIMITED,
+                    category="rate_limited",
+                    retryable=True,
+                )
+            ],
+        ),
+    )
     result = runner.invoke(app, ["bugbounty", "CVE-2021-44228"])
     assert result.exit_code == ExitCode.UPSTREAM_ERROR, result.stdout
-    # Handled cleanly into a typer.Exit (SystemExit), not an uncaught RateLimitError.
-    assert not isinstance(result.exception, RateLimitError)
+    assert "No bug bounty reports" not in result.stdout
+    assert "incomplete" in result.stdout.lower()
+
+
+def test_lookup_json_exposes_degraded_discovery_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(CVEService, "get_cve_info", lambda *_args: _cve("CVE-2021-44228"))
+    monkeypatch.setattr(
+        ExploitService,
+        "find_github_pocs",
+        lambda *_args, **_kwargs: pytest.fail("CLI used the legacy GitHub API"),
+    )
+    monkeypatch.setattr(
+        ExploitService,
+        "find_github_pocs_with_status",
+        lambda *_args, **_kwargs: ExploitFindResult(
+            exploits=[],
+            sources=[
+                SourceStatus(
+                    name="github",
+                    status=FetchStatus.RATE_LIMITED,
+                    category="rate_limited",
+                    retryable=True,
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr(
+        ExploitService,
+        "find_db_exploits_with_status",
+        lambda *_args: ExploitFindResult(
+            exploits=[],
+            sources=[SourceStatus(name="exploitdb", status=FetchStatus.EMPTY)],
+        ),
+    )
+    monkeypatch.setattr(
+        LabService,
+        "find_labs_with_status",
+        lambda *_args: LabFindResult(
+            labs=[],
+            sources=[SourceStatus(name="vulhub", status=FetchStatus.EMPTY)],
+        ),
+    )
+
+    result = runner.invoke(app, ["lookup", "CVE-2021-44228", "--format", "json"])
+
+    assert result.exit_code == ExitCode.OK, result.stdout
+    payload = json.loads(result.stdout)
+    assert payload["complete"] is False
+    assert payload["github_pocs"] == []
+    github_source = next(s for s in payload["sources"] if s["source"] == "github")
+    assert github_source["status"] == "rate_limited"
+
+
+def test_lookup_json_includes_unknown_optional_sources_in_overall_completeness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cve = _cve("CVE-2021-44228").model_copy(
+        update={
+            "epss": None,
+            "epss_source": SourceHealth(
+                status=SourceHealthStatus.ERROR,
+                category="offline",
+                retryable=False,
+            ),
+            "kev_status": None,
+            "kev_source": SourceHealth(
+                status=SourceHealthStatus.ERROR,
+                category="rate_limited",
+                retryable=True,
+            ),
+        }
+    )
+    monkeypatch.setattr(CVEService, "get_cve_info", lambda *_args: cve)
+    monkeypatch.setattr(
+        ExploitService,
+        "find_github_pocs_with_status",
+        lambda *_args, **_kwargs: ExploitFindResult(
+            exploits=[],
+            sources=[SourceStatus(name="github", status=FetchStatus.EMPTY)],
+        ),
+    )
+    monkeypatch.setattr(
+        ExploitService,
+        "find_db_exploits_with_status",
+        lambda *_args: ExploitFindResult(
+            exploits=[],
+            sources=[SourceStatus(name="exploitdb", status=FetchStatus.EMPTY)],
+        ),
+    )
+    monkeypatch.setattr(
+        LabService,
+        "find_labs_with_status",
+        lambda *_args: LabFindResult(
+            labs=[],
+            sources=[SourceStatus(name="vulhub", status=FetchStatus.EMPTY)],
+        ),
+    )
+
+    result = runner.invoke(app, ["lookup", "CVE-2021-44228", "--format", "json"])
+
+    assert result.exit_code == ExitCode.OK, result.stdout
+    payload = json.loads(result.stdout)
+    epss_source = next(s for s in payload["sources"] if s["source"] == "epss")
+    kev_source = next(s for s in payload["sources"] if s["source"] == "cisa_kev")
+    assert payload["complete"] is False
+    assert epss_source["status"] == "error"
+    assert epss_source["category"] == "offline"
+    assert kev_source["status"] == "rate_limited"
+    assert kev_source["category"] == "rate_limited"
 
 
 def test_cpes_rate_limited_exits_upstream_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -637,6 +1199,20 @@ def test_readme_throttled_exits_upstream(monkeypatch: pytest.MonkeyPatch) -> Non
     assert result.exit_code == ExitCode.UPSTREAM_ERROR, result.stdout
     # Handled cleanly into a typer.Exit (SystemExit), not an uncaught RateLimitError.
     assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_readme_http_5xx_exits_upstream_not_no_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable(self: ExploitService, repo: str) -> str:
+        raise http_mod.HTTPError("raw GitHub unavailable", status_code=503)
+
+    monkeypatch.setattr(ExploitService, "get_readme", unavailable)
+
+    result = runner.invoke(app, ["readme", _README_URL])
+
+    assert result.exit_code == ExitCode.UPSTREAM_ERROR
+    assert "raw GitHub unavailable" in result.stdout
 
 
 def test_readme_missing_exits_no_results(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -730,9 +1306,9 @@ def test_cpes_genuine_empty_exits_no_results(monkeypatch: pytest.MonkeyPatch) ->
 def test_cpe2cve_genuine_empty_exits_no_results(monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty NVD result (no vulnerabilities) still exits NO_RESULTS (2), not 5."""
 
-    def _empty_fetch_json(*_args: Any, **_kwargs: Any) -> Any:
+    def _empty_get_json(self: Any, *_args: Any, **_kwargs: Any) -> Any:
         return {"totalResults": 0, "vulnerabilities": []}
 
-    monkeypatch.setattr(http_mod, "fetch_json", _empty_fetch_json)
+    monkeypatch.setattr(http_mod.HTTPClient, "get_json", _empty_get_json)
     result = runner.invoke(app, ["cpe2cve", "cpe:2.3:a:apache:log4j:2.0"])
     assert result.exit_code == ExitCode.NO_RESULTS, result.stdout

@@ -27,11 +27,13 @@ from pocmap.models import (
     CVEInfo,
     CVEState,
     CVSSScore,
+    SourceHealth,
+    SourceHealthStatus,
 )
 from pocmap.utils.http import (
     OfflineError,
-    RateLimitError,
     ValidationError,
+    categorize_exception,
     is_programming_error,
 )
 from pocmap.utils.product_fallback import infer_vendor_product
@@ -44,6 +46,7 @@ logger = logging.getLogger(__name__)
 # rather than shown verbatim: "n/a" in a vendor column tells a reader nothing,
 # and it hides the fact that NVD often does know the answer.
 _PLACEHOLDER_NAMES = frozenset({"n/a", "na", "unknown", "not applicable", "-"})
+_CPE_PARTS = frozenset({"a", "h", "o"})
 
 
 def _blank_to_none(value: object) -> str | None:
@@ -52,6 +55,44 @@ def _blank_to_none(value: object) -> str | None:
         return None
     text = value.strip()
     return None if not text or text.lower() in _PLACEHOLDER_NAMES else text
+
+
+def _validate_cpe_query(value: str) -> str:
+    """Validate the supported CPE 2.3 and legacy 2.2 query forms."""
+    if not isinstance(value, str):
+        raise ValidationError(
+            f"Invalid CPE format: {value!r}. Expected: cpe:2.3:..."
+        )
+    text = value.strip()
+    if not text or any(char.isspace() or ord(char) < 32 for char in text):
+        raise ValidationError(
+            f"Invalid CPE format: {value!r}. Expected: cpe:2.3:..."
+        )
+
+    if text.startswith("cpe:2.3:"):
+        parts = text.split(":")
+        valid = (
+            len(parts) >= 5
+            and parts[2] in _CPE_PARTS
+            and parts[3] not in {"", "*", "-"}
+            and parts[4] not in {"", "*", "-"}
+        )
+    elif text.startswith("cpe:/"):
+        parts = text[5:].split(":")
+        valid = (
+            len(parts) >= 3
+            and parts[0] in _CPE_PARTS
+            and parts[1] not in {"", "*", "-"}
+            and parts[2] not in {"", "*", "-"}
+        )
+    else:
+        valid = False
+
+    if not valid:
+        raise ValidationError(
+            f"Invalid CPE format: {value!r}. Expected: cpe:2.3:..."
+        )
+    return text
 
 
 def _affected_from_nvd(nvd_record: dict[str, Any]) -> list[AffectedProduct]:
@@ -254,6 +295,38 @@ class CVEService:
                 f"Invalid CVE ID format: {cve_id!r}. Expected: CVE-YYYY-NNNN+"
             ) from exc
 
+    def get_epss(self, cve_id: str) -> float | None:
+        """Return the FIRST EPSS score without requiring a CVE.org record."""
+        cve_id = self.validate_cve_id(cve_id)
+        return self._cveorg.get_epss(cve_id)
+
+    def check_kev(self, cve_id: str) -> tuple[bool | None, SourceHealth]:
+        """Return the CISA KEV verdict and its source health independently."""
+        cve_id = self.validate_cve_id(cve_id)
+        is_kev, _record, source = self._check_kev_source(cve_id)
+        return is_kev, source
+
+    def _check_kev_source(
+        self, cve_id: str
+    ) -> tuple[bool | None, dict[str, Any] | None, SourceHealth]:
+        """Evaluate CISA KEV while preserving unavailable vs negative."""
+        try:
+            is_kev, kev_record = self._cveorg.is_kev(cve_id)
+            source = SourceHealth(status=SourceHealthStatus.OK, category="ok")
+        except Exception as exc:
+            if is_programming_error(exc):
+                raise
+            category, retryable = categorize_exception(exc)
+            logger.warning("CISA KEV lookup failed for %s: %s", cve_id, exc)
+            is_kev = None
+            kev_record = None
+            source = SourceHealth(
+                status=SourceHealthStatus.ERROR,
+                category=category,
+                retryable=retryable,
+            )
+        return is_kev, kev_record, source
+
     def get_cve_info(self, cve_id: str) -> CVEInfo:
         """Retrieve comprehensive information about a CVE.
 
@@ -340,9 +413,18 @@ class CVEService:
                 if not affected:
                     affected = _affected_from_nvd(nvd_record)
 
-        # Description is needed both for the response and to rank NVD CPE pairs
-        # when CVE.org left vendor/product blank.
-        description = self._cveorg.get_description(cve_id)
+        # The primary fetch already parsed the description. Only use the legacy
+        # refetch as an optional fallback; an enrichment failure must not discard
+        # an otherwise valid CVE.
+        description = _blank_to_none(record.get("description"))
+        if description is None:
+            try:
+                description = _blank_to_none(self._cveorg.get_description(cve_id))
+            except Exception as exc:
+                if is_programming_error(exc):
+                    raise
+                logger.debug("Description fallback unavailable for %s: %s", cve_id, exc)
+                description = None
 
         if vendor is None and product is None and affected:
             vendor, product = _pick_primary_affected(affected, description)
@@ -369,11 +451,30 @@ class CVEService:
             vendor = inferred_v
             product = inferred_p
 
-        # Get EPSS score
-        epss = self._cveorg.get_epss(cve_id)
+        # EPSS is optional enrichment. The client already falls back from its
+        # bulk catalogue to the per-CVE API; if both are unavailable, retain
+        # the primary CVE record and continue evaluating KEV independently.
+        try:
+            epss = self._cveorg.get_epss(cve_id)
+            epss_source = SourceHealth(
+                status=SourceHealthStatus.OK,
+                category="ok" if epss is not None else "empty",
+            )
+        except Exception as exc:
+            if is_programming_error(exc):
+                raise
+            category, retryable = categorize_exception(exc)
+            logger.warning("FIRST EPSS lookup failed for %s: %s", cve_id, exc)
+            epss = None
+            epss_source = SourceHealth(
+                status=SourceHealthStatus.ERROR,
+                category=category,
+                retryable=retryable,
+            )
 
-        # Check KEV status
-        is_kev, kev_record = self._cveorg.is_kev(cve_id)
+        # Check KEV independently from the other optional enrichments so a
+        # FIRST/CVE.org/reference failure cannot block a healthy CISA answer.
+        is_kev, kev_record, kev_source = self._check_kev_source(cve_id)
 
         # Get references
         references = self._cveorg.get_references(cve_id, kev_record if is_kev else None)
@@ -388,7 +489,9 @@ class CVEService:
             description=description,
             cvss=cvss,
             epss=epss,
+            epss_source=epss_source,
             kev_status=is_kev,
+            kev_source=kev_source,
             cwes=cwes,
             references=references,
             vendor=vendor or "N/A",
@@ -451,32 +554,8 @@ class CVEService:
         Raises:
             ValidationError: If the CPE format is invalid.
         """
-        if not cpe_string.startswith("cpe:"):
-            raise ValidationError(
-                f"Invalid CPE format: {cpe_string!r}. Expected: cpe:2.3:..."
-            )
-
-        from pocmap.config import NVD_API_BASE, settings
-        from pocmap.utils.http import fetch_json
-
-        try:
-            data = fetch_json(
-                NVD_API_BASE,
-                headers=settings.nvd_headers,
-                params={"cpeName": cpe_string},
-            )
-            if data and data.get("vulnerabilities"):
-                return [
-                    v.get("cve", {}).get("id")
-                    for v in data["vulnerabilities"]
-                    if v.get("cve", {}).get("id")
-                ]
-        except Exception as exc:
-            if is_programming_error(exc) or isinstance(exc, (OfflineError, RateLimitError)):
-                raise
-            logger.warning("CPE-to-CVE lookup failed for %s: %s", cpe_string, exc)
-
-        return []
+        cpe_string = _validate_cpe_query(cpe_string)
+        return self._nvd.get_cves_for_cpe(cpe_string)
 
     def _build_cvss(self, record: dict[str, Any]) -> CVSSScore:
         """Build a CVSSScore from a CVE.org record."""

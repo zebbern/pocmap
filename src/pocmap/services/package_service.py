@@ -289,24 +289,32 @@ class PackageService:
         except offline/throttled, which are real upstream failures.
         """
         used: list[str] = []
+        # Query the two independent catalogues independently: a failed EPSS
+        # download must not suppress a healthy KEV answer (or vice versa).
         try:
-            # Bulk, not per-CVE: one cached download each, then dict lookups.
             epss = self._cveorg.epss_scores()
-            kev = self._cveorg.kev_ids()
             for vuln in vulns:
                 for cve in vuln.cve_ids:
                     if vuln.epss is None:
                         vuln.epss = epss.get(cve.upper())
-                    if not vuln.kev_status:
-                        vuln.kev_status = cve.upper() in kev
-            # Only claim a source that actually produced data. An empty
-            # catalogue means the feed failed, and silently reporting
-            # ``kev_status: false`` off that would understate the risk of every
-            # CVE in the result.
             if epss:
                 used.append("epss")
+        except (OfflineError, RateLimitError):
+            raise
+        except Exception as exc:
+            if is_programming_error(exc):
+                raise
+            logger.warning("EPSS enrichment unavailable: %s", exc)
+
+        try:
+            kev = self._cveorg.kev_ids()
             if kev:
                 used.append("cisa_kev")
+                for vuln in vulns:
+                    if vuln.cve_ids:
+                        vuln.kev_status = any(
+                            cve.upper() in kev for cve in vuln.cve_ids
+                        )
             else:
                 logger.warning("CISA KEV catalogue unavailable; kev_status is not authoritative")
         except (OfflineError, RateLimitError):
@@ -314,7 +322,7 @@ class PackageService:
         except Exception as exc:
             if is_programming_error(exc):
                 raise
-            logger.warning("EPSS/KEV enrichment unavailable: %s", exc)
+            logger.warning("CISA KEV enrichment unavailable: %s", exc)
         return used
 
     @staticmethod

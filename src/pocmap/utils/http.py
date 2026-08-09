@@ -564,6 +564,11 @@ class HTTPClient:
         )
 
         self._session = requests.Session()
+        # Preserve Requests' standard process-level proxy, CA-bundle, and
+        # ``.netrc`` behavior. Operators can explicitly disable it with
+        # POCMAP_HTTP_TRUST_ENV=0; project .env files cannot change this
+        # process trust setting.
+        self._session.trust_env = settings.http_trust_env
         self._session.headers.update(self.headers)
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
@@ -734,6 +739,7 @@ class HTTPClient:
         default: Any = None,
         timeout: int | None = None,
         no_cache: bool = False,
+        raise_on_invalid_json: bool = False,
         **kwargs: Any,
     ) -> Any:
         """Send a GET request and parse the response as JSON.
@@ -750,6 +756,9 @@ class HTTPClient:
             default: Value returned on HTTP 404 or when a 2xx body is not valid JSON.
             timeout: Per-request timeout override (falls back to instance default).
             no_cache: When ``True``, bypass the cache entirely (no read, no write).
+            raise_on_invalid_json: Raise :class:`HTTPError` when a successful
+                response is not valid JSON. The compatibility default returns
+                *default* instead.
             **kwargs: Additional arguments passed to ``requests.get``.
 
         Returns:
@@ -798,8 +807,14 @@ class HTTPClient:
             )
         try:
             data = resp.json()
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
             logger.warning("Failed to parse JSON from %s", url)
+            if raise_on_invalid_json:
+                raise HTTPError(
+                    f"Failed to parse JSON from {url}",
+                    status_code=resp.status_code,
+                    url=url,
+                ) from exc
             return default
         if cache_key is not None:
             cache.set(cache_key, resp.text, status=resp.status_code)
@@ -826,13 +841,18 @@ class HTTPClient:
             url: Target URL.
             headers: Additional headers.
             params: URL query parameters.
-            default: Value to return on failure.
+            default: Value returned on HTTP 404.
             timeout: Per-request timeout override (falls back to instance default).
             no_cache: When ``True``, bypass the cache entirely (no read, no write).
             **kwargs: Additional arguments.
 
         Returns:
-            Response body text, or *default* on failure.
+            Response body text, or *default* on HTTP 404.
+
+        Raises:
+            HTTPError: Non-2xx response other than 404.
+            RateLimitError: Upstream throttled the request.
+            OfflineError: Offline mode with no cached response.
         """
         cache = _get_cache()
         offline = self._is_offline()
@@ -856,6 +876,13 @@ class HTTPClient:
         resp = self.get(url, headers=headers, params=params, timeout=timeout, **kwargs)
         if resp.status_code == 404:
             return default
+        if not 200 <= resp.status_code < 300:
+            detail = (resp.text or "").strip()[:200]
+            raise HTTPError(
+                f"HTTP {resp.status_code} from {url}: {detail}",
+                status_code=resp.status_code,
+                url=url,
+            )
         text = _decode_text_body(resp)
         if cache_key is not None and resp.status_code == 200:
             cache.set(cache_key, text, status=resp.status_code)
@@ -1024,11 +1051,11 @@ def fetch_json(
         url: Target URL.
         headers: Additional headers.
         params: URL query parameters.
-        default: Fallback value on failure.
+        default: Fallback value on HTTP 404.
         timeout: Request timeout override.
 
     Returns:
-        Parsed JSON data, or *default*.
+        Parsed JSON data, or *default* on HTTP 404 / invalid JSON.
     """
     client = _get_default_client()
     return client.get_json(url, headers=headers, params=params, default=default, timeout=timeout)
@@ -1047,11 +1074,11 @@ def fetch_text(
         url: Target URL.
         headers: Additional headers.
         params: URL query parameters.
-        default: Fallback value on failure.
+        default: Fallback value on HTTP 404.
         timeout: Request timeout override.
 
     Returns:
-        Response body text, or *default*.
+        Response body text, or *default* on HTTP 404.
     """
     client = _get_default_client()
     return client.get_text(url, headers=headers, params=params, default=default, timeout=timeout)

@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from dotenv import dotenv_values, find_dotenv
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -50,7 +52,6 @@ def _default_cache_dir() -> Path:
 DEFAULT_HTTP_TIMEOUT: Final[int] = 30
 DEFAULT_MAX_RETRIES: Final[int] = 3
 DEFAULT_BACKOFF_FACTOR: Final[float] = 1.5
-DEFAULT_THREAD_POOL_SIZE: Final[int] = 10
 
 # Persistent HTTP response cache (see utils/cache.py).
 DEFAULT_CACHE_TTL: Final[int] = 3600  # seconds an entry stays fresh
@@ -173,7 +174,8 @@ class Settings:
     Load order (later overrides earlier):
         1. Default values defined here.
         2. ``.env`` file in the project root.
-        3. Environment variables.
+        3. Closest ``.env`` file from the working directory upward.
+        4. Environment variables.
 
     Attributes:
         github_api_token: Optional GitHub personal access token.
@@ -181,7 +183,12 @@ class Settings:
         http_timeout: Request timeout in seconds.
         max_retries: Maximum number of retries for failed requests.
         backoff_factor: Exponential backoff multiplier.
-        thread_pool_size: Default worker count for thread pools.
+        http_trust_env: Whether Requests may inherit proxy, CA bundle, and
+            ``.netrc`` configuration from the process environment
+            (process-level ``POCMAP_HTTP_TRUST_ENV`` only). Enabled by default
+            for standard Requests proxy and CA behavior, but deliberately
+            ignored in project ``.env`` files so a checkout cannot change the
+            process trust boundary.
         user_agents_file: Path to the user agents list file.
         cache_dir: Directory for cached data.
         cache_enabled: Whether the persistent HTTP response cache is active.
@@ -211,7 +218,6 @@ class Settings:
     http_timeout: int = DEFAULT_HTTP_TIMEOUT
     max_retries: int = DEFAULT_MAX_RETRIES
     backoff_factor: float = DEFAULT_BACKOFF_FACTOR
-    thread_pool_size: int = DEFAULT_THREAD_POOL_SIZE
     user_agents_file: Path = USER_AGENTS_FILE
     cache_dir: Path = field(default_factory=_default_cache_dir)
     cache_enabled: bool = True
@@ -225,6 +231,7 @@ class Settings:
     poc_source_max_mb: int = DEFAULT_POC_SOURCE_MAX_MB
     poc_source_total_max_mb: int = DEFAULT_POC_SOURCE_TOTAL_MAX_MB
     log_level: str = "INFO"
+    http_trust_env: bool = True
 
     @property
     def github_headers(self) -> dict[str, str]:
@@ -264,59 +271,72 @@ class Settings:
         return f"pocmap/{__version__}"
 
 
-def _load_env_file(env_path: Path) -> None:
-    """Parse a simple ``.env`` file and inject values into ``os.environ``."""
-    if not env_path.exists():
-        return
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        os.environ[key] = value
+def _read_env_file(env_path: Path) -> dict[str, str]:
+    """Parse a ``.env`` file without changing process state."""
+    return {
+        key: value
+        for key, value in dotenv_values(env_path).items()
+        if value is not None
+    }
 
 
 def _build_settings() -> Settings:
     """Construct a :class:`Settings` instance from all configuration sources."""
-    # Load .env from the CWD upward FIRST, then the install root.
+    # Read install-root defaults first, then let the closest CWD ``.env`` win.
+    # Values stay in this local mapping: loading arbitrary project keys into ``os.environ``
+    # would let Requests consume HTTPS_PROXY / REQUESTS_CA_BUNDLE and redirect
+    # authenticated API traffic.
     #
     # PROJECT_ROOT is derived from the package location, so for a pip install it
     # is <venv>/Lib — a path no user ever puts a .env in. Loading only from there
     # meant the .env workflow README documents did nothing for anyone who did not
-    # install from a source checkout. CWD-first matches every other tool and is
+    # install from a source checkout. CWD precedence matches every other tool and is
     # what "create a .env in your project" actually means.
-    try:
-        from dotenv import find_dotenv, load_dotenv
-
-        found = find_dotenv(usecwd=True)
-        if found:
-            load_dotenv(found)
-        load_dotenv(PROJECT_ROOT / ".env")  # source checkouts, without overriding
-    except ImportError:
-        _load_env_file(Path.cwd() / ".env")
-        _load_env_file(PROJECT_ROOT / ".env")
+    file_values = _read_env_file(PROJECT_ROOT / ".env")
+    working_env = find_dotenv(usecwd=True)
+    if working_env:
+        file_values.update(_read_env_file(Path(working_env)))
 
     prefix = "POCMAP_"
+
+    def _value(env_var: str) -> str | None:
+        """Return process environment first, then the isolated .env value."""
+        return os.environ.get(env_var, file_values.get(env_var))
+
     def _safe_int(env_var: str, default: int) -> int:
         """Parse an environment variable as an integer with fallback."""
         try:
-            return int(os.getenv(env_var, default))
+            raw = _value(env_var)
+            return default if raw is None else int(raw)
         except (ValueError, TypeError):
             return default
 
     def _safe_float(env_var: str, default: float) -> float:
         """Parse an environment variable as a float with fallback."""
         try:
-            return float(os.getenv(env_var, default))
+            raw = _value(env_var)
+            return default if raw is None else float(raw)
         except (ValueError, TypeError):
             return default
 
     def _safe_bool(env_var: str, default: bool) -> bool:
         """Parse an environment variable as a boolean with fallback."""
-        raw = os.getenv(env_var)
+        raw = _value(env_var)
         if raw is None:
             return default
         return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+    def _safe_process_bool(env_var: str, default: bool) -> bool:
+        """Parse a process-only boolean that project .env files cannot enable."""
+        raw = os.environ.get(env_var)
+        if raw is None:
+            return default
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+    def _safe_str(env_var: str, default: str) -> str:
+        """Return a configured string without treating an empty value as absent."""
+        raw = _value(env_var)
+        return default if raw is None else raw
 
     def _safe_dir(env_var: str, default: Path) -> Path:
         """Parse an environment variable as a directory path with fallback.
@@ -326,25 +346,23 @@ def _build_settings() -> Settings:
         directory pocmap manages — and the PoC-source directory is one pocmap
         evicts from.
         """
-        raw = os.getenv(env_var)
+        raw = _value(env_var)
         if raw is None or not raw.strip():
             return default
         return Path(raw.strip())
 
     return Settings(
-        github_api_token=os.getenv(f"{prefix}GITHUB_API_TOKEN")
-        or os.getenv("GITHUB_API_TOKEN"),
-        nvd_api_key=os.getenv(f"{prefix}NVD_API_KEY") or os.getenv("NVD_API_KEY"),
+        github_api_token=_value(f"{prefix}GITHUB_API_TOKEN")
+        or _value("GITHUB_API_TOKEN"),
+        nvd_api_key=_value(f"{prefix}NVD_API_KEY") or _value("NVD_API_KEY"),
         http_timeout=_safe_int(f"{prefix}HTTP_TIMEOUT", DEFAULT_HTTP_TIMEOUT),
         max_retries=_safe_int(f"{prefix}MAX_RETRIES", DEFAULT_MAX_RETRIES),
         backoff_factor=_safe_float(
             f"{prefix}BACKOFF_FACTOR", DEFAULT_BACKOFF_FACTOR
         ),
-        thread_pool_size=_safe_int(
-            f"{prefix}THREAD_POOL_SIZE", DEFAULT_THREAD_POOL_SIZE
-        ),
+        http_trust_env=_safe_process_bool(f"{prefix}HTTP_TRUST_ENV", True),
         user_agents_file=Path(
-            os.getenv(f"{prefix}USER_AGENTS_FILE", str(USER_AGENTS_FILE))
+            _safe_str(f"{prefix}USER_AGENTS_FILE", str(USER_AGENTS_FILE))
         ),
         cache_dir=_safe_dir(f"{prefix}CACHE_DIR", _default_cache_dir()),
         cache_enabled=_safe_bool(f"{prefix}CACHE_ENABLED", True),
@@ -365,7 +383,7 @@ def _build_settings() -> Settings:
             f"{prefix}POC_SOURCE_TOTAL_MAX_MB", DEFAULT_POC_SOURCE_TOTAL_MAX_MB
         ),
         offline=_safe_bool(f"{prefix}OFFLINE", False),
-        log_level=os.getenv(f"{prefix}LOG_LEVEL", "INFO"),
+        log_level=_safe_str(f"{prefix}LOG_LEVEL", "INFO"),
     )
 
 

@@ -33,12 +33,15 @@ from pocmap.config import (
     settings,
 )
 from pocmap.models import ATTACKTechnique
-from pocmap.utils.http import HTTPClient, HTTPError, OfflineError, RateLimitError
+from pocmap.utils.http import HTTPClient, HTTPError
 
 logger = logging.getLogger(__name__)
 
 _ATTACK_DIR_RE = re.compile(r"^attack-(\d+)\.(\d+)$")
 _SNAPSHOT_DIR_RE = re.compile(r"^kev-(\d{2})\.(\d{2})\.(\d{4})$")
+_CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+_TECHNIQUE_ID_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
+_NOT_FOUND = object()
 
 
 class ATTACKClient:
@@ -72,12 +75,13 @@ class ATTACKClient:
         Raises:
             OfflineError: Offline mode with no cached copy of the feed.
             RateLimitError: The feed host throttled the request.
+            HTTPError: The feed failed or returned a malformed catalogue.
         """
         index = self._load()
         return index.get(cve_id.upper().strip(), [])
 
     def coverage(self) -> int:
-        """How many CVEs the loaded mapping set covers (0 if unavailable)."""
+        """Return how many CVEs the loaded mapping set covers."""
         return len(self._load())
 
     # -- Internals --
@@ -89,13 +93,9 @@ class ATTACKClient:
 
         data = self._fetch()
         index: dict[str, list[ATTACKTechnique]] = {}
-        for obj in data.get("mapping_objects", []) if isinstance(data, dict) else []:
-            if not isinstance(obj, dict):
-                continue
+        for obj in data["mapping_objects"]:
             cve = str(obj.get("capability_id") or "").upper().strip()
             technique = ATTACKTechnique.from_ctid(obj)
-            if not cve.startswith("CVE-") or not technique.technique_id:
-                continue
             index.setdefault(cve, []).append(technique)
 
         # Exploitation first: "how is it exploited" is the more actionable half,
@@ -114,33 +114,35 @@ class ATTACKClient:
         """Fetch the mapping JSON, self-healing if the pinned snapshot moved."""
         try:
             data = self._client.get_json(
-                ATTACK_KEV_PINNED_URL, headers=settings.default_headers
+                ATTACK_KEV_PINNED_URL,
+                headers=settings.default_headers,
+                default=_NOT_FOUND,
+                raise_on_invalid_json=True,
             )
-            if isinstance(data, dict) and data.get("mapping_objects"):
-                return data
-        except (OfflineError, RateLimitError):
-            # Both mean "could not look up", not "no mappings exist".
-            raise
         except HTTPError as exc:
-            logger.info(
-                "Pinned ATT&CK mapping snapshot unavailable (%s); discovering latest",
-                exc,
-            )
+            if exc.status_code != 404:
+                raise
+            data = _NOT_FOUND
+
+        if data is not _NOT_FOUND:
+            return _validate_catalogue(data, ATTACK_KEV_PINNED_URL)
 
         discovered = self._discover_latest_url()
-        if not discovered:
-            logger.warning("No ATT&CK mapping snapshot could be resolved")
-            return {}
-        try:
-            data = self._client.get_json(discovered, headers=settings.default_headers)
-        except (OfflineError, RateLimitError):
-            raise
-        except HTTPError as exc:
-            logger.warning("ATT&CK mapping fetch failed for %s: %s", discovered, exc)
-            return {}
-        return data if isinstance(data, dict) else {}
+        data = self._client.get_json(
+            discovered,
+            headers=settings.default_headers,
+            default=_NOT_FOUND,
+            raise_on_invalid_json=True,
+        )
+        if data is _NOT_FOUND:
+            raise HTTPError(
+                "Discovered ATT&CK catalogue returned HTTP 404",
+                status_code=404,
+                url=discovered,
+            )
+        return _validate_catalogue(data, discovered)
 
-    def _discover_latest_url(self) -> str | None:
+    def _discover_latest_url(self) -> str:
         """Walk the published directory tree to the newest enterprise snapshot.
 
         Only reached when the pinned URL 404s, so the GitHub API budget is not
@@ -149,14 +151,14 @@ class ATTACKClient:
         attack_dirs = self._list_dir(ATTACK_KEV_CONTENTS_API)
         newest_attack = _newest(attack_dirs, _ATTACK_DIR_RE, lambda m: (int(m[1]), int(m[2])))
         if not newest_attack:
-            return None
+            raise HTTPError("ATT&CK catalogue discovery found no version directory")
 
         snaps = self._list_dir(f"{ATTACK_KEV_CONTENTS_API}/{newest_attack}")
         newest_snap = _newest(
             snaps, _SNAPSHOT_DIR_RE, lambda m: (int(m[3]), int(m[1]), int(m[2]))
         )
         if not newest_snap:
-            return None
+            raise HTTPError("ATT&CK catalogue discovery found no snapshot directory")
 
         files = self._list_dir(
             f"{ATTACK_KEV_CONTENTS_API}/{newest_attack}/{newest_snap}/enterprise",
@@ -164,27 +166,39 @@ class ATTACKClient:
         )
         target = next((f for f in files if f.endswith(".json")), None)
         if not target:
-            return None
+            raise HTTPError("ATT&CK catalogue discovery found no JSON file")
         from pocmap.config import _CTID_RAW
 
         return f"{_CTID_RAW}/{newest_attack}/{newest_snap}/enterprise/{target}"
 
     def _list_dir(self, api_url: str, want: str = "dir") -> list[str]:
         """List entry names of one GitHub contents endpoint."""
-        try:
-            data = self._client.get_json(api_url, headers=settings.github_headers)
-        except (OfflineError, RateLimitError):
-            raise
-        except HTTPError as exc:
-            logger.debug("ATT&CK mapping discovery failed for %s: %s", api_url, exc)
-            return []
+        data = self._client.get_json(
+            api_url,
+            headers=settings.github_headers,
+            default=_NOT_FOUND,
+            raise_on_invalid_json=True,
+        )
+        if data is _NOT_FOUND:
+            raise HTTPError(
+                "ATT&CK catalogue discovery returned HTTP 404",
+                status_code=404,
+                url=api_url,
+            )
         if not isinstance(data, list):
-            return []
-        return [
-            str(e.get("name"))
-            for e in data
-            if isinstance(e, dict) and e.get("type") == want and e.get("name")
-        ]
+            raise HTTPError("Invalid ATT&CK catalogue discovery response")
+
+        names: list[str] = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                raise HTTPError("Invalid ATT&CK catalogue discovery entry")
+            name = entry.get("name")
+            entry_type = entry.get("type")
+            if not isinstance(name, str) or not name or not isinstance(entry_type, str):
+                raise HTTPError("Invalid ATT&CK catalogue discovery entry")
+            if entry_type == want:
+                names.append(name)
+        return names
 
     def close(self) -> None:
         """Release the underlying HTTP client."""
@@ -215,3 +229,28 @@ def _newest(
         if best is None or rank > best[0]:
             best = (rank, name)
     return best[1] if best else None
+
+
+def _validate_catalogue(data: Any, url: str) -> dict[str, Any]:
+    """Reject malformed or suspiciously empty CTID catalogues."""
+    if not isinstance(data, dict):
+        raise HTTPError("Invalid ATT&CK catalogue: expected object", url=url)
+    mappings = data.get("mapping_objects")
+    if not isinstance(mappings, list) or not mappings:
+        raise HTTPError(
+            "Invalid ATT&CK catalogue: mapping_objects must be non-empty",
+            url=url,
+        )
+
+    for obj in mappings:
+        if not isinstance(obj, dict):
+            raise HTTPError("Invalid ATT&CK catalogue mapping entry", url=url)
+        cve = obj.get("capability_id")
+        technique = obj.get("attack_object_id")
+        if not isinstance(cve, str) or not _CVE_ID_RE.fullmatch(cve.strip()):
+            raise HTTPError("Invalid ATT&CK catalogue CVE identifier", url=url)
+        if not isinstance(technique, str) or not _TECHNIQUE_ID_RE.fullmatch(
+            technique.strip()
+        ):
+            raise HTTPError("Invalid ATT&CK catalogue technique identifier", url=url)
+    return data

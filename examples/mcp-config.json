@@ -7,7 +7,7 @@
     "4. Config file location — macOS: ~/Library/Application Support/Claude/claude_desktop_config.json ; Windows: %APPDATA%/Claude/claude_desktop_config.json",
     "5. The env tokens are optional but raise API rate limits; omit or leave blank to run unauthenticated.",
     "6. Restart Claude Desktop after editing. The server speaks STDIO by default.",
-    "7. Optional version pin: last arg pocmap-mcp@X.Y.Z (that release must ship the pocmap-mcp console script)."
+    "7. Optional version pin: change the --from package arg to pocmap[server]==X.Y.Z and keep pocmap-mcp as the last arg."
   ],
   "mcpServers": {
     "pocmap": {

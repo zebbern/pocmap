@@ -16,6 +16,9 @@ Everything runs against a ``tmp_path`` cache dir (or a monkeypatched
 from __future__ import annotations
 
 import dataclasses
+import json
+import multiprocessing
+import time
 from pathlib import Path
 
 import pytest
@@ -44,7 +47,7 @@ def _cve(
     severity: Severity = Severity.HIGH,
     base_score: float | None = 7.5,
     epss: float | None = 10.0,
-    kev: bool = False,
+    kev: bool | None = False,
 ) -> CVEInfo:
     """Build a minimal CVEInfo for snapshotting."""
     return CVEInfo(
@@ -61,8 +64,8 @@ def _rec(
     severity: str | None = "HIGH",
     base_score: float | None = 7.5,
     epss: float | None = 10.0,
-    kev: bool = False,
-    has_poc: bool = False,
+    kev: bool | None = False,
+    has_poc: bool | None = False,
 ) -> SnapshotRecord:
     """Build a SnapshotRecord directly (diff fixtures)."""
     return SnapshotRecord(
@@ -73,6 +76,49 @@ def _rec(
         kev_status=kev,
         has_poc=has_poc,
     )
+
+
+def _snapshot_update_process(
+    cache_dir: str,
+    query_key: str,
+    cve_id: str,
+    output_path: str,
+    started_path: str,
+    entered_save_path: str | None = None,
+    release_path: str | None = None,
+) -> None:
+    """Run one real snapshot transaction in a spawned child process."""
+    Path(started_path).write_text("started", encoding="utf-8")
+
+    if entered_save_path is not None and release_path is not None:
+
+        class PausingSnapshotStore(SnapshotStore):
+            def save(self, query_key: str, cves: object) -> Path:
+                Path(entered_save_path).write_text("saving", encoding="utf-8")
+                deadline = time.monotonic() + 10
+                while not Path(release_path).exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("test did not release the snapshot writer")
+                    time.sleep(0.01)
+                return super().save(query_key, cves)  # type: ignore[arg-type]
+
+        store: SnapshotStore = PausingSnapshotStore(cache_dir)
+    else:
+        store = SnapshotStore(cache_dir)
+
+    delta = store.update_and_diff(query_key, [_cve(cve_id)])
+    Path(output_path).write_text(json.dumps(delta.to_dict()), encoding="utf-8")
+
+
+def _wait_for_process_file(path: Path, process: multiprocessing.Process) -> None:
+    """Wait for a child marker without hiding an early child-process failure."""
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        if process.exitcode is not None:
+            pytest.fail(f"snapshot worker exited early with code {process.exitcode}")
+        if time.monotonic() >= deadline:
+            pytest.fail(f"timed out waiting for snapshot worker marker {path.name}")
+        time.sleep(0.01)
 
 
 @pytest.fixture
@@ -110,6 +156,15 @@ def test_save_then_load_round_trips_result_set(store: SnapshotStore) -> None:
     assert log4j.has_poc is False
 
 
+def test_save_then_load_preserves_unknown_kev_status(store: SnapshotStore) -> None:
+    store.save("unknown-kev", [_cve("CVE-2024-9999", kev=None)])
+
+    loaded = store.load("unknown-kev")
+
+    assert loaded is not None
+    assert loaded[0].kev_status is None
+
+
 def test_load_missing_snapshot_returns_none(store: SnapshotStore) -> None:
     assert store.load(store.make_key("latest", {"since": "7d"})) is None
 
@@ -124,6 +179,19 @@ def test_save_preserves_has_poc_from_recent_result(store: SnapshotStore) -> None
     assert loaded is not None
     assert loaded[0].cve_id == "CVE-2024-0001"
     assert loaded[0].has_poc is True
+
+
+def test_save_preserves_unknown_has_poc_from_recent_result(store: SnapshotStore) -> None:
+    result = RecentExploitResult(
+        cve_info=_cve("CVE-2024-0001"),
+        has_poc=None,
+    )
+
+    store.save("unknown-poc", [result])
+    loaded = store.load("unknown-poc")
+
+    assert loaded is not None
+    assert loaded[0].has_poc is None
 
 
 def test_save_accepts_records_and_mappings(store: SnapshotStore) -> None:
@@ -167,6 +235,79 @@ def test_module_level_functions_use_cache_dir(tmp_path: Path) -> None:
     loaded = load_snapshot(key, cache_dir=tmp_path)
     assert loaded is not None
     assert loaded[0].cve_id == "CVE-2017-5638"
+
+
+def test_update_and_diff_replaces_baseline_atomically(store: SnapshotStore) -> None:
+    key = store.make_key("latest", {"since": "24h"})
+
+    first = store.update_and_diff(key, [_cve("CVE-2024-0001")])
+    second = store.update_and_diff(key, [_cve("CVE-2024-0002")])
+
+    assert first.added_ids == ("CVE-2024-0001",)
+    assert second.added_ids == ("CVE-2024-0002",)
+    assert second.removed_ids == ("CVE-2024-0001",)
+
+
+def test_same_query_updates_are_serialized_across_processes(tmp_path: Path) -> None:
+    """The second process must diff against the first process's committed baseline."""
+    ctx = multiprocessing.get_context("spawn")
+    cache_dir = tmp_path / "cache"
+    key = SnapshotStore.make_key("latest", {"since": "24h"})
+    first_output = tmp_path / "first.json"
+    second_output = tmp_path / "second.json"
+    first_started = tmp_path / "first-started"
+    second_started = tmp_path / "second-started"
+    first_saving = tmp_path / "first-saving"
+    release_first = tmp_path / "release-first"
+
+    first = ctx.Process(
+        target=_snapshot_update_process,
+        args=(
+            str(cache_dir),
+            key,
+            "CVE-2024-0001",
+            str(first_output),
+            str(first_started),
+            str(first_saving),
+            str(release_first),
+        ),
+    )
+    second = ctx.Process(
+        target=_snapshot_update_process,
+        args=(
+            str(cache_dir),
+            key,
+            "CVE-2024-0002",
+            str(second_output),
+            str(second_started),
+        ),
+    )
+
+    first.start()
+    try:
+        _wait_for_process_file(first_saving, first)
+        second.start()
+        _wait_for_process_file(second_started, second)
+        time.sleep(0.2)
+        assert not second_output.exists(), "second transaction bypassed the query lock"
+
+        release_first.write_text("release", encoding="utf-8")
+        first.join(timeout=10)
+        second.join(timeout=10)
+        assert first.exitcode == 0
+        assert second.exitcode == 0
+
+        second_delta = json.loads(second_output.read_text(encoding="utf-8"))
+        assert [row["cve_id"] for row in second_delta["added"]] == ["CVE-2024-0002"]
+        assert [row["cve_id"] for row in second_delta["removed"]] == ["CVE-2024-0001"]
+    finally:
+        release_first.touch(exist_ok=True)
+        for process in (first, second):
+            if process.pid is None:
+                continue
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
 
 
 def test_store_defaults_to_settings_cache_dir(
@@ -249,6 +390,19 @@ def test_diff_reports_kev_flip_as_changed() -> None:
     assert ChangeReason.KEV_GAINED in diff.changed[0].reasons
 
 
+@pytest.mark.parametrize("previous,current", [(None, False), (None, True), (False, None), (True, None)])
+def test_diff_does_not_treat_unknown_kev_as_a_flip(
+    previous: bool | None, current: bool | None
+) -> None:
+    diff = diff_snapshots(
+        [_rec("CVE-2100-0099", kev=previous)],
+        [_rec("CVE-2100-0099", kev=current)],
+    )
+
+    assert diff.changed == ()
+    assert diff.unchanged == 1
+
+
 def test_diff_reports_severity_escalation_as_changed() -> None:
     previous = [_rec("CVE-2100-0002", severity="MEDIUM", base_score=5.0)]
     current = [_rec("CVE-2100-0002", severity="CRITICAL", base_score=5.0)]
@@ -277,6 +431,15 @@ def test_diff_reports_poc_gained() -> None:
 
     diff = diff_snapshots(previous, current)
     assert ChangeReason.POC_GAINED in diff.changed[0].reasons
+
+
+def test_diff_does_not_treat_unknown_to_true_as_poc_gained() -> None:
+    previous = [_rec("CVE-2100-0004", has_poc=None)]
+    current = [_rec("CVE-2100-0004", has_poc=True)]
+
+    diff = diff_snapshots(previous, current)
+
+    assert diff.is_empty is True
 
 
 def test_diff_ignores_sub_threshold_movements() -> None:

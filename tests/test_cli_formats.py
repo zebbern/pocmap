@@ -44,13 +44,14 @@ from pocmap.models import (
     Severity,
     VersionConstraint,
 )
-from pocmap.services.bb_service import BugBountyService
+from pocmap.services.bb_service import BugBountyFindResult, BugBountyService
 from pocmap.services.cve_service import CVEService
-from pocmap.services.lab_service import LabService
+from pocmap.services.lab_service import LabFindResult, LabService
 from pocmap.services.product_service import ProductDiscoveryService
-from pocmap.services.recent_service import RecentService
+from pocmap.services.recent_service import RecentFindResult, RecentService
 from pocmap.utils.exit_codes import ExitCode
 from pocmap.utils.formatters import format_bb_table
+from pocmap.utils.http import FetchStatus, SourceStatus
 
 runner = CliRunner()
 
@@ -146,11 +147,36 @@ DISCOVERY = ProductDiscoveryResult(
 @pytest.fixture
 def stub_services(monkeypatch: pytest.MonkeyPatch) -> None:
     """Neutralize every network-bound service method used by the read commands."""
-    monkeypatch.setattr(LabService, "find_labs", lambda self, cve: list(LABS))
-    monkeypatch.setattr(BugBountyService, "find_reports", lambda self, cve: list(REPORTS))
+    monkeypatch.setattr(
+        LabService,
+        "find_labs_with_status",
+        lambda self, cve: LabFindResult(
+            labs=list(LABS),
+            sources=[SourceStatus(name="vulhub", status=FetchStatus.OK, count=len(LABS))],
+        ),
+    )
+    monkeypatch.setattr(
+        BugBountyService,
+        "find_reports_with_status",
+        lambda self, cve: BugBountyFindResult(
+            reports=list(REPORTS),
+            sources=[
+                SourceStatus(
+                    name="hackerone", status=FetchStatus.OK, count=len(REPORTS)
+                )
+            ],
+        ),
+    )
     monkeypatch.setattr(CVEService, "get_cpes", lambda self, cve: list(CPES))
     monkeypatch.setattr(CVEService, "cpe_to_cves", lambda self, cpe: list(CVE_IDS))
-    monkeypatch.setattr(RecentService, "find_recent_cves", lambda self, **kw: list(RECENT))
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: RecentFindResult(
+            results=list(RECENT),
+            filter_stats={"poc_check": {"unknown": 0}},
+        ),
+    )
     monkeypatch.setattr(
         ProductDiscoveryService, "discover_by_product", lambda self, **kw: DISCOVERY
     )
@@ -262,24 +288,47 @@ def test_sarif_not_applicable_exits_invalid_input(
 # ---------------------------------------------------------------------------
 
 def test_empty_labs_exits_no_results(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(LabService, "find_labs", lambda self, cve: [])
+    monkeypatch.setattr(
+        LabService,
+        "find_labs_with_status",
+        lambda self, cve: LabFindResult(
+            labs=[],
+            sources=[SourceStatus(name="vulhub", status=FetchStatus.EMPTY)],
+        ),
+    )
     result = runner.invoke(app, ["labs", CVE])
     assert result.exit_code == ExitCode.NO_RESULTS  # 2
     assert f"No labs found for {CVE}" in result.stdout
 
 
 def test_empty_latest_exits_no_results(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(RecentService, "find_recent_cves", lambda self, **kw: [])
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: RecentFindResult(
+            results=[], filter_stats={"poc_check": None}
+        ),
+    )
     result = runner.invoke(app, ["latest"])
     assert result.exit_code == ExitCode.NO_RESULTS  # 2
 
 
 def test_empty_latest_json_still_valid(monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty machine-readable result is still a well-formed document (exit 2)."""
-    monkeypatch.setattr(RecentService, "find_recent_cves", lambda self, **kw: [])
+    monkeypatch.setattr(
+        RecentService,
+        "find_recent_cves_with_stats",
+        lambda self, **kw: RecentFindResult(
+            results=[], filter_stats={"poc_check": None}
+        ),
+    )
     result = runner.invoke(app, ["latest", "--format", "json"])
     assert result.exit_code == ExitCode.NO_RESULTS
-    assert json.loads(result.stdout) == {"total": 0, "cves": []}
+    assert json.loads(result.stdout) == {
+        "total": 0,
+        "cves": [],
+        "filter_stats": {"poc_check": None},
+    }
 
 
 def test_empty_discover_exits_no_results(monkeypatch: pytest.MonkeyPatch) -> None:

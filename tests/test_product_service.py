@@ -14,7 +14,7 @@ from pocmap.services.product_service import (
     ProductDiscoveryService,
     _cpe_search_params,
 )
-from pocmap.utils.http import OfflineError
+from pocmap.utils.http import HTTPError, OfflineError
 
 svc = ProductDiscoveryService()
 
@@ -467,6 +467,31 @@ def test_paged_query_does_not_seek_when_everything_fits(
     assert requested == [0]  # no wasted extra request
 
 
+@pytest.mark.parametrize("api_key", [None, "nvd-key"])
+def test_paged_query_uses_same_bounded_page_size_with_or_without_key(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None
+) -> None:
+    import dataclasses
+
+    import pocmap.services.product_service as product_service_module
+
+    service = ProductDiscoveryService()
+    requested: list[int] = []
+    configured = dataclasses.replace(product_service_module.settings, nvd_api_key=api_key)
+    monkeypatch.setattr(product_service_module, "settings", configured)
+
+    def fake_get_json(url: str, **kw: object) -> dict[str, object]:
+        params = kw.get("params") or {}
+        assert isinstance(params, dict)
+        requested.append(int(params["resultsPerPage"]))  # type: ignore[arg-type]
+        return {"totalResults": 0, "vulnerabilities": []}
+
+    monkeypatch.setattr(service._client, "get_json", fake_get_json)
+
+    assert service._paged_nvd_query({"keywordSearch": "x"}, limit=50, label="t") == []
+    assert requested == [50]
+
+
 def test_discover_propagates_offline_error_from_cpe_resolution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -480,3 +505,77 @@ def test_discover_propagates_offline_error_from_cpe_resolution(
     with pytest.raises(OfflineError):
         service.discover_by_product("nginx")
     assert calls == []
+
+
+def test_discover_propagates_cpe_http_failure_without_keyword_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, calls = _routed_service(monkeypatch, [])
+
+    def boom(*_a: object, **_k: object) -> list[tuple[str, str]]:
+        raise HTTPError("dictionary failed", status_code=500)
+
+    monkeypatch.setattr(service._cpe_client, "resolve", boom)
+    with pytest.raises(HTTPError, match="dictionary failed"):
+        service.discover_by_product("nginx")
+    assert calls == []
+
+
+def test_paged_query_healthy_zero_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = ProductDiscoveryService()
+
+    def fake_get_json(*_args: object, **kwargs: object) -> dict[str, object]:
+        assert kwargs["raise_on_invalid_json"] is True
+        return {"totalResults": 0, "vulnerabilities": []}
+
+    monkeypatch.setattr(service._client, "get_json", fake_get_json)
+    assert service.search_nvd_by_keyword("missing") == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {},
+        {"totalResults": "1", "vulnerabilities": []},
+        {"totalResults": 1, "vulnerabilities": "invalid"},
+        {"totalResults": 1, "vulnerabilities": [{}]},
+    ],
+)
+def test_paged_query_malformed_payload_raises(
+    monkeypatch: pytest.MonkeyPatch, payload: object
+) -> None:
+    service = ProductDiscoveryService()
+    monkeypatch.setattr(service._client, "get_json", lambda *_a, **_k: payload)
+
+    with pytest.raises(HTTPError, match="schema"):
+        service.search_nvd_by_keyword("nginx")
+
+
+def test_paged_query_http_failure_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = ProductDiscoveryService()
+
+    def boom(*_args: object, **_kwargs: object) -> object:
+        raise HTTPError("NVD failed", status_code=500)
+
+    monkeypatch.setattr(service._client, "get_json", boom)
+    with pytest.raises(HTTPError, match="NVD failed"):
+        service.search_nvd_by_keyword("nginx")
+
+
+def test_paged_query_later_page_failure_is_explicit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ProductDiscoveryService()
+    calls = 0
+
+    def fake_get_json(*_args: object, **_kwargs: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _nvd_page(total=25, start=0, per_page=20)
+        raise HTTPError("second page failed", status_code=500)
+
+    monkeypatch.setattr(service._client, "get_json", fake_get_json)
+    with pytest.raises(HTTPError, match="second page failed"):
+        service.search_nvd_by_keyword("nginx", limit=50)

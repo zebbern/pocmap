@@ -1,11 +1,11 @@
 # -----------------------------------------------------------------------------
 # examples/ci-github-actions.yml
 #
-# Sample GitHub Actions job for a CONSUMER repository that uses PocMap as a CI
-# security gate. It:
+# Sample GitHub Actions workflow for a CONSUMER repository that uses PocMap as
+# a CI security gate. It:
 #   1. installs PocMap,
 #   2. runs `pocmap bulk` over a CVE list, emitting SARIF 2.1.0 to a file,
-#   3. uploads the SARIF to GitHub code scanning (Security tab), and
+#   3. passes only the SARIF artifact to a separately privileged upload job,
 #   4. fails the build when any CVE trips the `--fail-on kev` policy (exit 6).
 #
 # `pocmap bulk --format sarif` writes the SARIF log to STDOUT (the `--fail-on`
@@ -23,30 +23,27 @@ on:
   schedule:
     - cron: "0 6 * * *" # daily at 06:00 UTC
 
-permissions:
-  contents: read
-  security-events: write # required to upload SARIF to code scanning
+permissions: {}
 
 jobs:
-  cve-gate:
+  scan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
 
       - name: Install PocMap
-        # PocMap is not yet on PyPI — install from Git. Once published, this
-        # becomes `pip install pocmap`.
-        run: pip install "git+https://github.com/zebbern/pocmap.git"
+        run: python -m pip install "pocmap==2.9.0"
 
       - name: Scan CVEs -> SARIF (gate evaluated, job not failed yet)
         id: scan
-        env:
-          # The built-in token raises the GitHub API rate limit for PoC lookups.
-          GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p out
           set +e
@@ -54,12 +51,14 @@ jobs:
           echo "code=$?" >> "$GITHUB_OUTPUT"
           set -e
 
-      - name: Upload SARIF to GitHub code scanning
-        if: always() # upload even when the gate trips, so findings are visible
-        uses: github/codeql-action/upload-sarif@v3
+      - name: Preserve SARIF for the separately privileged upload job
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          sarif_file: out/pocmap.sarif
-          category: pocmap
+          name: pocmap-sarif
+          path: out/pocmap.sarif
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Enforce the policy gate
         # Exit code 6 == ExitCode.POLICY_FAIL: a KEV CVE was present.
@@ -74,3 +73,29 @@ jobs:
         run: |
           echo "::error::PocMap exited ${{ steps.scan.outputs.code }} (operational error)."
           exit 1
+
+  upload-sarif:
+    needs: scan
+    # Fork pull requests do not receive security-events: write. The scan still
+    # runs and enforces policy there; only the privileged upload is skipped.
+    if: >-
+      always() &&
+      needs.scan.result != 'cancelled' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Download SARIF produced by the unprivileged scan
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: pocmap-sarif
+          path: out/
+
+      - name: Upload SARIF to GitHub code scanning
+        uses: github/codeql-action/upload-sarif@7211b7c8077ea37d8641b6271f6a365a22a5fbfa # v4.36.0
+        with:
+          sarif_file: out/pocmap.sarif
+          category: pocmap

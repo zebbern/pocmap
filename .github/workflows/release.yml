@@ -3,12 +3,10 @@ name: Release
 # Build, validate, and publish PocMap to PyPI.
 #
 # Triggers:
-#   - push of a tag matching  v*         -> build + validate + PUBLISH to PyPI
-#   - pull_request  /  workflow_dispatch -> build + validate ONLY (no publish),
-#     so packaging regressions are caught before a release tag is ever cut.
-#
-# The `build` job ALWAYS runs on every trigger (it is the dry-run / build-check
-# gate). The `publish` job is guarded so it only fires for real `v*` tag pushes.
+#   - push of a tag matching v* -> run the reusable CI/packaging gate, then
+#     publish the exact wheel and sdist that gate tested
+#   - workflow_dispatch -> run the same gate without publishing
+# Pull requests are covered by ci.yml directly, including its package job.
 #
 # ---------------------------------------------------------------------------
 # ONE-TIME MANUAL SETUP  ([needs-user] — the maintainer must do this once,
@@ -40,8 +38,9 @@ name: Release
 #      match the one registered on PyPI in step 2.
 #
 #  4. Cut a release:
-#       - Bump  __version__  in  src/pocmap/__init__.py , commit, then:
-#           git tag v2.0.1  &&  git push origin v2.0.1
+#       - Move the Unreleased notes into the new version section, bump
+#         __version__ in src/pocmap/__init__.py, commit, then tag that version:
+#           git tag vX.Y.Z  &&  git push origin vX.Y.Z
 #       - The tag push runs this workflow and the `publish` job uploads to PyPI.
 #         Afterwards  `pip install pocmap`  /  `pipx install pocmap`  works.
 #
@@ -52,53 +51,19 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build & validate (sdist + wheel)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Install build tooling
-        run: |
-          python -m pip install --upgrade pip
-          pip install build twine
-
-      - name: Build sdist and wheel
-        run: python -m build
-
-      - name: Check distribution metadata (twine)
-        run: python -m twine check dist/*
-
-      - name: Smoke-test the wheel (install + entry point)
-        run: |
-          python -m venv /tmp/smoke
-          /tmp/smoke/bin/python -m pip install --upgrade pip
-          /tmp/smoke/bin/python -m pip install dist/*.whl
-          /tmp/smoke/bin/pocmap --version
-
-      - name: Upload distribution artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
+  quality:
+    name: Reusable CI and tested artifacts
+    uses: ./.github/workflows/ci.yml
 
   publish:
     name: Publish to PyPI (Trusted Publishing / OIDC)
-    needs: build
+    needs: quality
     # Only publish for real version tags pushed to the repo — never on pull
     # requests or manual (workflow_dispatch) dry-runs.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -110,7 +75,7 @@ jobs:
       id-token: write # REQUIRED for OIDC Trusted Publishing (no stored token)
     steps:
       - name: Download built distributions
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: dist
           path: dist/
@@ -118,4 +83,4 @@ jobs:
       - name: Publish to PyPI
         # Uses this repo's registered Trusted Publisher (see setup notes above).
         # Reads dist/ by default; no username/password/API token required.
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0

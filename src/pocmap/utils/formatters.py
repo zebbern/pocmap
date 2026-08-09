@@ -79,6 +79,15 @@ def _epss_color(epss: float | None) -> str:
     return "spring_green2"
 
 
+def _format_kev_status(status: bool | None, *, rich: bool = True) -> str:
+    """Render KEV's three states without turning unavailable into negative."""
+    if status is True:
+        return "[red1]Yes[/red1]" if rich else "Yes"
+    if status is False:
+        return "No"
+    return "[gold1]Unknown[/gold1]" if rich else "Unknown"
+
+
 def format_cve_table(cve: CVEInfo) -> Table:
     """Format a :class:`CVEInfo` as a Rich table for console display.
 
@@ -112,7 +121,7 @@ def format_cve_table(cve: CVEInfo) -> Table:
     else:
         cwe_str = "N/A"
 
-    kev_str = "[red1]Yes[/red1]" if cve.kev_status else "No"
+    kev_str = _format_kev_status(cve.kev_status)
 
     table = Table(
         show_lines=True,
@@ -291,10 +300,15 @@ def format_recent_cves_table(results: list[RecentExploitResult]) -> Table:
         )
 
         # KEV
-        kev_str = "[red1]Yes[/red1]" if cve.kev_status else "No"
+        kev_str = _format_kev_status(cve.kev_status)
 
         # PoC
-        poc_str = "[spring_green2]Yes[/spring_green2]" if result.has_poc else "No"
+        if result.has_poc is True:
+            poc_str = "[spring_green2]Yes[/spring_green2]"
+        elif result.has_poc is False:
+            poc_str = "No"
+        else:
+            poc_str = "[gold1]Unknown[/gold1]"
 
         # PoC sources
         poc_sources_str = ", ".join(s.value for s in result.poc_sources) if result.poc_sources else "N/A"
@@ -332,7 +346,7 @@ def format_report_summary(entry: ReportEntry) -> str:
         f"CVE: {entry.cve_info.id}",
         f"  Severity: {_severity} ({_base_score})",
         f"  EPSS: {entry.cve_info.epss}%" if entry.cve_info.epss else "  EPSS: N/A",
-        f"  KEV: {'Yes' if entry.cve_info.kev_status else 'No'}",
+        f"  KEV: {_format_kev_status(entry.cve_info.kev_status, rich=False)}",
         f"  Vendor: {entry.cve_info.vendor or 'N/A'}",
         f"  Product: {entry.cve_info.product or 'N/A'}",
         f"  CWEs: {', '.join(entry.cve_info.cwes) if entry.cve_info.cwes else 'N/A'}",

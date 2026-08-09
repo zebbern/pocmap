@@ -182,9 +182,43 @@ MCP tools return plain objects under an open `{"type": "object"}` output schema 
       ],
       "title": "Severity",
       "type": "string"
+    },
+    "SourceHealth": {
+      "description": "Health of an optional upstream used to enrich an otherwise valid record.",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/SourceHealthStatus",
+          "default": "unknown",
+          "description": "Whether the source answered authoritatively"
+        },
+        "category": {
+          "default": "unknown",
+          "description": "Shared upstream outcome category (ok, rate_limited, offline, network_error)",
+          "title": "Category",
+          "type": "string"
+        },
+        "retryable": {
+          "default": false,
+          "description": "Whether retrying may produce an answer",
+          "title": "Retryable",
+          "type": "boolean"
+        }
+      },
+      "title": "SourceHealth",
+      "type": "object"
+    },
+    "SourceHealthStatus": {
+      "description": "Whether an enrichment source produced an authoritative answer.",
+      "enum": [
+        "ok",
+        "error",
+        "unknown"
+      ],
+      "title": "SourceHealthStatus",
+      "type": "string"
     }
   },
-  "description": "Comprehensive CVE (Common Vulnerabilities and Exposures) record.\n\nAttributes:\n    id: The CVE identifier (e.g., ``CVE-2021-44228``).\n    description: Human-readable vulnerability description.\n    cvss: CVSS scoring information.\n    epss: Exploit Prediction Scoring System score (0.0 -- 100.0).\n    kev_status: Whether the CVE is in CISA's Known Exploited Vulnerabilities catalog.\n    cwes: List of associated CWE (Common Weakness Enumeration) identifiers.\n    references: Dictionary of reference names to URLs.\n    vendor: Affected vendor name.\n    product: Affected product name.\n    publication_date: Date the CVE was published.\n    state: Current publication state.\n    ransomware_usage: Whether the CVE is known to be used in ransomware campaigns.",
+  "description": "Comprehensive CVE (Common Vulnerabilities and Exposures) record.\n\nAttributes:\n    id: The CVE identifier (e.g., ``CVE-2021-44228``).\n    description: Human-readable vulnerability description.\n    cvss: CVSS scoring information.\n    epss: Exploit Prediction Scoring System score (0.0 -- 100.0).\n    epss_source: Health of the FIRST EPSS lookup; distinguishes an\n        authoritative no-score result from an unavailable source.\n    kev_status: Whether the CVE is in CISA's Known Exploited Vulnerabilities\n        catalog, or ``None`` when the catalogue could not be checked.\n    kev_source: Health of the CISA KEV catalogue lookup.\n    cwes: List of associated CWE (Common Weakness Enumeration) identifiers.\n    references: Dictionary of reference names to URLs.\n    vendor: Affected vendor name.\n    product: Affected product name.\n    publication_date: Date the CVE was published.\n    state: Current publication state.\n    ransomware_usage: Whether the CVE is known to be used in ransomware campaigns.",
   "properties": {
     "id": {
       "description": "CVE identifier",
@@ -232,11 +266,26 @@ MCP tools return plain objects under an open `{"type": "object"}` output schema 
       "description": "EPSS score (0-100)",
       "title": "Epss"
     },
+    "epss_source": {
+      "$ref": "#/$defs/SourceHealth",
+      "description": "Health of the FIRST EPSS lookup"
+    },
     "kev_status": {
-      "default": false,
-      "description": "CISA KEV status",
-      "title": "Kev Status",
-      "type": "boolean"
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "CISA KEV status; null means the catalogue was unavailable or not checked",
+      "title": "Kev Status"
+    },
+    "kev_source": {
+      "$ref": "#/$defs/SourceHealth",
+      "description": "Health of the CISA KEV catalogue lookup"
     },
     "cwes": {
       "description": "Associated CWEs",
@@ -911,7 +960,7 @@ MCP tools return plain objects under an open `{"type": "object"}` output schema 
       "type": "object"
     },
     "CVEInfo": {
-      "description": "Comprehensive CVE (Common Vulnerabilities and Exposures) record.\n\nAttributes:\n    id: The CVE identifier (e.g., ``CVE-2021-44228``).\n    description: Human-readable vulnerability description.\n    cvss: CVSS scoring information.\n    epss: Exploit Prediction Scoring System score (0.0 -- 100.0).\n    kev_status: Whether the CVE is in CISA's Known Exploited Vulnerabilities catalog.\n    cwes: List of associated CWE (Common Weakness Enumeration) identifiers.\n    references: Dictionary of reference names to URLs.\n    vendor: Affected vendor name.\n    product: Affected product name.\n    publication_date: Date the CVE was published.\n    state: Current publication state.\n    ransomware_usage: Whether the CVE is known to be used in ransomware campaigns.",
+      "description": "Comprehensive CVE (Common Vulnerabilities and Exposures) record.\n\nAttributes:\n    id: The CVE identifier (e.g., ``CVE-2021-44228``).\n    description: Human-readable vulnerability description.\n    cvss: CVSS scoring information.\n    epss: Exploit Prediction Scoring System score (0.0 -- 100.0).\n    epss_source: Health of the FIRST EPSS lookup; distinguishes an\n        authoritative no-score result from an unavailable source.\n    kev_status: Whether the CVE is in CISA's Known Exploited Vulnerabilities\n        catalog, or ``None`` when the catalogue could not be checked.\n    kev_source: Health of the CISA KEV catalogue lookup.\n    cwes: List of associated CWE (Common Weakness Enumeration) identifiers.\n    references: Dictionary of reference names to URLs.\n    vendor: Affected vendor name.\n    product: Affected product name.\n    publication_date: Date the CVE was published.\n    state: Current publication state.\n    ransomware_usage: Whether the CVE is known to be used in ransomware campaigns.",
       "properties": {
         "id": {
           "description": "CVE identifier",
@@ -959,11 +1008,26 @@ MCP tools return plain objects under an open `{"type": "object"}` output schema 
           "description": "EPSS score (0-100)",
           "title": "Epss"
         },
+        "epss_source": {
+          "$ref": "#/$defs/SourceHealth",
+          "description": "Health of the FIRST EPSS lookup"
+        },
         "kev_status": {
-          "default": false,
-          "description": "CISA KEV status",
-          "title": "Kev Status",
-          "type": "boolean"
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "CISA KEV status; null means the catalogue was unavailable or not checked",
+          "title": "Kev Status"
+        },
+        "kev_source": {
+          "$ref": "#/$defs/SourceHealth",
+          "description": "Health of the CISA KEV catalogue lookup"
         },
         "cwes": {
           "description": "Associated CWEs",
@@ -1421,9 +1485,43 @@ MCP tools return plain objects under an open `{"type": "object"}` output schema 
       ],
       "title": "Severity",
       "type": "string"
+    },
+    "SourceHealth": {
+      "description": "Health of an optional upstream used to enrich an otherwise valid record.",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/SourceHealthStatus",
+          "default": "unknown",
+          "description": "Whether the source answered authoritatively"
+        },
+        "category": {
+          "default": "unknown",
+          "description": "Shared upstream outcome category (ok, rate_limited, offline, network_error)",
+          "title": "Category",
+          "type": "string"
+        },
+        "retryable": {
+          "default": false,
+          "description": "Whether retrying may produce an answer",
+          "title": "Retryable",
+          "type": "boolean"
+        }
+      },
+      "title": "SourceHealth",
+      "type": "object"
+    },
+    "SourceHealthStatus": {
+      "description": "Whether an enrichment source produced an authoritative answer.",
+      "enum": [
+        "ok",
+        "error",
+        "unknown"
+      ],
+      "title": "SourceHealthStatus",
+      "type": "string"
     }
   },
-  "description": "A complete report entry for a single CVE.\n\nThis aggregates all discovered information about a CVE including\nexploit code, lab environments, and bug bounty reports.\n\nAttributes:\n    cve_info: Core CVE metadata and scoring.\n    exploits: List of discovered exploit code sources.\n    labs: List of available lab/CTF environments.\n    bb_reports: List of bug bounty write-ups.\n    generated_at: Timestamp when the report was generated.",
+  "description": "A complete report entry for a single CVE.\n\nThis aggregates all discovered information about a CVE including\nexploit code, lab environments, and bug bounty reports.\n\nAttributes:\n    cve_info: Core CVE metadata and scoring.\n    exploits: List of discovered exploit code sources.\n    labs: List of available lab/CTF environments.\n    bb_reports: List of bug bounty write-ups.\n    sources: Per-upstream health records for every discovery source.\n    generated_at: Timestamp when the report was generated.",
   "properties": {
     "cve_info": {
       "$ref": "#/$defs/CVEInfo",
@@ -1451,6 +1549,15 @@ MCP tools return plain objects under an open `{"type": "object"}` output schema 
         "$ref": "#/$defs/BugBountyReport"
       },
       "title": "Bb Reports",
+      "type": "array"
+    },
+    "sources": {
+      "description": "Per-upstream discovery source health",
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Sources",
       "type": "array"
     },
     "generated_at": {
@@ -1486,7 +1593,7 @@ MCP tools return plain objects under an open `{"type": "object"}` output schema 
       "type": "string"
     }
   },
-  "description": "A vulnerability affecting one *package* coordinate, as OSV files it.\n\nDistinct from :class:`CVEInfo`, which is keyed on a CPE product. The unit\nhere is a dependency \u2014 ``PyPI/django``, ``Maven/org.apache\u2026:log4j-core`` \u2014\nso this model carries the one thing a CPE record cannot: the releases that\nfix the issue.\n\n``fixed_versions`` is scoped to the queried package. One advisory covers\nevery package that ships the vulnerable code and their fix streams differ,\nso a version listed here is a real upgrade target for *this* package only.\nSeveral entries are normal rather than contradictory \u2014 a project backports\na fix to each maintained branch.\n\nAn empty ``fixed_versions`` means no fix is published for this package, not\nthat it is unaffected.\n\nAttributes:\n    id: OSV identifier (``GHSA-\u2026``, ``PYSEC-\u2026``, ``RUSTSEC-\u2026``, ``CVE-\u2026``).\n    aliases: Other identifiers the advisory is cross-referenced under.\n    cve_ids: CVE identifiers among ``id``/``aliases``; empty is common, as\n        many ecosystem advisories never receive one.\n    summary: One-line advisory title.\n    details: Full advisory prose, when the caller asked for it.\n    severity: Qualitative rating, derived from the CVSS vector when one is\n        scoreable and otherwise from the publisher's own label.\n    cvss_score: CVSS 3.x base score computed from ``cvss_vector``. ``None``\n        for a 4.0-only advisory, which pocmap does not score locally.\n    cvss_vector: The CVSS vector string as published.\n    fixed_versions: Releases fixing this issue *for this package*.\n    introduced_versions: Releases that introduced it.\n    epss: EPSS exploitation probability (0-100), when a CVE alias exists.\n    kev_status: Whether a CVE alias is in the CISA KEV catalog.\n    withdrawn: RFC3339 timestamp if the advisory was retracted.\n    published: Publication timestamp.\n    modified: Last-modified timestamp.\n    url: Canonical OSV page for the advisory.",
+  "description": "A vulnerability affecting one *package* coordinate, as OSV files it.\n\nDistinct from :class:`CVEInfo`, which is keyed on a CPE product. The unit\nhere is a dependency \u2014 ``PyPI/django``, ``Maven/org.apache\u2026:log4j-core`` \u2014\nso this model carries the one thing a CPE record cannot: the releases that\nfix the issue.\n\n``fixed_versions`` is scoped to the queried package. One advisory covers\nevery package that ships the vulnerable code and their fix streams differ,\nso a version listed here is a real upgrade target for *this* package only.\nSeveral entries are normal rather than contradictory \u2014 a project backports\na fix to each maintained branch.\n\nAn empty ``fixed_versions`` means no fix is published for this package, not\nthat it is unaffected.\n\nAttributes:\n    id: OSV identifier (``GHSA-\u2026``, ``PYSEC-\u2026``, ``RUSTSEC-\u2026``, ``CVE-\u2026``).\n    aliases: Other identifiers the advisory is cross-referenced under.\n    cve_ids: CVE identifiers among ``id``/``aliases``; empty is common, as\n        many ecosystem advisories never receive one.\n    summary: One-line advisory title.\n    details: Full advisory prose, when the caller asked for it.\n    severity: Qualitative rating, derived from the CVSS vector when one is\n        scoreable and otherwise from the publisher's own label.\n    cvss_score: CVSS 3.x base score computed from ``cvss_vector``. ``None``\n        for a 4.0-only advisory, which pocmap does not score locally.\n    cvss_vector: The CVSS vector string as published.\n    fixed_versions: Releases fixing this issue *for this package*.\n    introduced_versions: Releases that introduced it.\n    epss: EPSS exploitation probability (0-100), when a CVE alias exists.\n    kev_status: Whether a CVE alias is in the CISA KEV catalog, or\n        ``None`` when the catalogue was unavailable/not queried.\n    withdrawn: RFC3339 timestamp if the advisory was retracted.\n    published: Publication timestamp.\n    modified: Last-modified timestamp.\n    url: Canonical OSV page for the advisory.",
   "properties": {
     "id": {
       "description": "OSV advisory identifier",
@@ -1600,10 +1707,17 @@ MCP tools return plain objects under an open `{"type": "object"}` output schema 
       "title": "Epss"
     },
     "kev_status": {
-      "default": false,
-      "description": "Listed in the CISA KEV catalog",
-      "title": "Kev Status",
-      "type": "boolean"
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Listed in CISA KEV; null when the catalogue was unavailable",
+      "title": "Kev Status"
     },
     "withdrawn": {
       "anyOf": [

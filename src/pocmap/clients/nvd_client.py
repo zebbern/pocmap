@@ -9,13 +9,59 @@ Reference: https://nvd.nist.gov/developers/vulnerabilities
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from pocmap.config import NVD_API_BASE, settings
 from pocmap.models import CVSSScore, CVSSVersion
-from pocmap.utils.http import HTTPClient, HTTPError, OfflineError, RateLimitError
+from pocmap.utils.http import HTTPClient, HTTPError
 
 logger = logging.getLogger(__name__)
+
+_CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+_NOT_FOUND = object()
+
+
+def _vulnerability_records(data: Any, *, context: str) -> list[dict[str, Any]]:
+    """Validate an NVD CVE response before callers treat it as authoritative."""
+    if not isinstance(data, dict):
+        raise HTTPError(f"Invalid NVD response schema for {context}: expected object")
+
+    total = data.get("totalResults")
+    vulnerabilities = data.get("vulnerabilities")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise HTTPError(
+            f"Invalid NVD response schema for {context}: invalid totalResults"
+        )
+    if not isinstance(vulnerabilities, list):
+        raise HTTPError(
+            f"Invalid NVD response schema for {context}: vulnerabilities is not a list"
+        )
+    if total == 0:
+        if vulnerabilities:
+            raise HTTPError(
+                f"Invalid NVD response schema for {context}: zero results contained rows"
+            )
+        return []
+    if not vulnerabilities or len(vulnerabilities) > total:
+        raise HTTPError(
+            f"Invalid NVD response schema for {context}: inconsistent result count"
+        )
+
+    records: list[dict[str, Any]] = []
+    for row in vulnerabilities:
+        if not isinstance(row, dict) or not isinstance(row.get("cve"), dict):
+            raise HTTPError(
+                f"Invalid NVD response schema for {context}: malformed vulnerability"
+            )
+        record = row["cve"]
+        cve_id = record.get("id")
+        if not isinstance(cve_id, str) or not _CVE_ID_RE.fullmatch(cve_id):
+            raise HTTPError(
+                f"Invalid NVD response schema for {context}: invalid CVE identifier"
+            )
+        records.append(record)
+    return records
 
 
 class NVDClient:
@@ -63,22 +109,61 @@ class NVDClient:
                 self._base_url,
                 headers=headers,
                 params=params,
+                default=None,
+                raise_on_invalid_json=True,
             )
-            if data and data.get("totalResults", 0) > 0:
-                cve = data["vulnerabilities"][0]["cve"]
-                return cve if isinstance(cve, dict) else None
-        except OfflineError:
-            # Offline cache-miss must surface, not degrade to None ("no data").
+        except HTTPError as exc:
+            if exc.status_code == 404:
+                return None
             raise
-        except RateLimitError:
-            # A throttled upstream must surface as UPSTREAM_ERROR, not degrade to
-            # None ("no data") — the CLI relies on this to exit 5, not NO_RESULTS.
-            raise
-        except HTTPError:
-            # SECURITY: strip apiKey from any logged URL before logging
-            safe_cve_id = cve_id.upper()
-            logger.warning("NVD API request failed for %s", safe_cve_id)
-        return None
+        if data is None:  # A direct CVE lookup may legitimately be 404.
+            return None
+
+        records = _vulnerability_records(data, context=f"CVE {cve_id.upper()}")
+        if not records:
+            return None
+        if data["totalResults"] != 1 or len(records) != 1:
+            raise HTTPError(
+                f"Invalid NVD response schema for CVE {cve_id.upper()}: "
+                "exact ID query did not return exactly one record",
+                url=self._base_url,
+            )
+        record = records[0]
+        if record["id"].upper() != cve_id.upper():
+            raise HTTPError(
+                f"Invalid NVD response schema for CVE {cve_id.upper()}: "
+                "response identifier did not match query",
+                url=self._base_url,
+            )
+        return record
+
+    def get_cves_for_cpe(self, cpe: str) -> list[str]:
+        """Return CVE identifiers for a CPE, preserving upstream failures."""
+        headers = {**(settings.nvd_headers or {})}
+        if self.api_key:
+            headers["apiKey"] = self.api_key
+
+        data = self._client.get_json(
+            self._base_url,
+            headers=headers,
+            params={"cpeName": cpe, "resultsPerPage": 2000},
+            default=_NOT_FOUND,
+            raise_on_invalid_json=True,
+        )
+        if data is _NOT_FOUND:
+            raise HTTPError(
+                "NVD CPE query returned HTTP 404",
+                status_code=404,
+                url=self._base_url,
+            )
+
+        records = _vulnerability_records(data, context=f"CPE {cpe}")
+        if len(records) != data["totalResults"]:
+            raise HTTPError(
+                f"NVD response for CPE {cpe} was truncated; refusing a partial result",
+                url=self._base_url,
+            )
+        return list(dict.fromkeys(record["id"].upper() for record in records))
 
     _CVSS_VERSIONS: tuple[tuple[str, str, CVSSVersion], ...] = (
         ("cvssMetricV40", "cvssData", CVSSVersion.V4_0),

@@ -22,13 +22,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import pocmap.clients.cpe_client as cpe_client_module
 from pocmap.clients.cpe_client import CPEDictionaryClient
 from pocmap.utils.http import HTTPError, OfflineError, RateLimitError
 
 
 def _products(*cpe_names: str) -> dict[str, Any]:
     """Build an NVD CPE-dictionary payload from bare CPE names."""
-    return {"products": [{"cpe": {"cpeName": name}} for name in cpe_names]}
+    return {
+        "totalResults": len(cpe_names),
+        "products": [{"cpe": {"cpeName": name}} for name in cpe_names],
+    }
 
 
 def _client(payload: Any) -> CPEDictionaryClient:
@@ -253,9 +257,10 @@ def test_offline_error_propagates() -> None:
         client.resolve("nginx")
 
 
-def test_generic_http_error_degrades_to_empty() -> None:
+def test_generic_http_error_propagates() -> None:
     client = _raising_client(HTTPError("500", status_code=500))
-    assert client.resolve("nginx") == []
+    with pytest.raises(HTTPError, match="500"):
+        client.resolve("nginx")
 
 
 def test_blank_product_short_circuits_without_a_request() -> None:
@@ -265,7 +270,49 @@ def test_blank_product_short_circuits_without_a_request() -> None:
     http.get_json.assert_not_called()
 
 
-def test_malformed_payload_yields_no_pairs() -> None:
-    assert _client({"products": [{"cpe": {}}]}).resolve("nginx") == []
-    assert _client({"products": "nope"}).resolve("nginx") == []
-    assert _client(None).resolve("nginx") == []
+def test_healthy_zero_products_is_empty() -> None:
+    assert _client(_products()).resolve("nginx") == []
+
+
+def test_dictionary_fetch_paginates_until_total_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cpe_client_module, "_RESULTS_PER_PAGE", 2)
+    http = MagicMock()
+    http.get_json.side_effect = [
+        {
+            "totalResults": 3,
+            "products": [
+                {"cpe": {"cpeName": "cpe:2.3:a:f5:nginx:1.0:*:*:*:*:*:*:*"}},
+                {"cpe": {"cpeName": "cpe:2.3:a:f5:nginx:1.1:*:*:*:*:*:*:*"}},
+            ],
+        },
+        {
+            "totalResults": 3,
+            "products": [
+                {"cpe": {"cpeName": "cpe:2.3:a:nginx:nginx:1.2:*:*:*:*:*:*:*"}}
+            ],
+        },
+    ]
+    client = CPEDictionaryClient(http_client=http)
+
+    assert client.resolve("nginx") == [("f5", "nginx"), ("nginx", "nginx")]
+    assert [
+        call.kwargs["params"]["startIndex"] for call in http.get_json.call_args_list
+    ] == [0, 2]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {},
+        {"totalResults": "1", "products": []},
+        {"totalResults": 1, "products": "nope"},
+        {"totalResults": 1, "products": [{"cpe": {}}]},
+        {"totalResults": 1, "products": ["not-an-entry"]},
+    ],
+)
+def test_malformed_payload_raises(payload: Any) -> None:
+    with pytest.raises(HTTPError, match="schema"):
+        _client(payload).resolve("nginx")

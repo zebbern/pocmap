@@ -108,6 +108,14 @@ class CVEState(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
+class SourceHealthStatus(str, Enum):
+    """Whether an enrichment source produced an authoritative answer."""
+
+    OK = "ok"
+    ERROR = "error"
+    UNKNOWN = "unknown"
+
+
 class ExploitSource(str, Enum):
     """Known sources for exploit code."""
 
@@ -154,6 +162,20 @@ class MSFRank(str, Enum):
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
+
+class SourceHealth(BaseModel):
+    """Health of an optional upstream used to enrich an otherwise valid record."""
+
+    status: SourceHealthStatus = Field(
+        default=SourceHealthStatus.UNKNOWN,
+        description="Whether the source answered authoritatively",
+    )
+    category: str = Field(
+        default="unknown",
+        description="Shared upstream outcome category (ok, rate_limited, offline, network_error)",
+    )
+    retryable: bool = Field(default=False, description="Whether retrying may produce an answer")
+
 
 class VersionConstraint(BaseModel):
     """Parsed version constraint for matching against CVE-affected versions.
@@ -274,7 +296,8 @@ class PackageVulnerability(BaseModel):
         fixed_versions: Releases fixing this issue *for this package*.
         introduced_versions: Releases that introduced it.
         epss: EPSS exploitation probability (0-100), when a CVE alias exists.
-        kev_status: Whether a CVE alias is in the CISA KEV catalog.
+        kev_status: Whether a CVE alias is in the CISA KEV catalog, or
+            ``None`` when the catalogue was unavailable/not queried.
         withdrawn: RFC3339 timestamp if the advisory was retracted.
         published: Publication timestamp.
         modified: Last-modified timestamp.
@@ -300,7 +323,10 @@ class PackageVulnerability(BaseModel):
     epss: float | None = Field(
         default=None, ge=0.0, le=100.0, description="EPSS exploitation probability (0-100)"
     )
-    kev_status: bool = Field(default=False, description="Listed in the CISA KEV catalog")
+    kev_status: bool | None = Field(
+        default=None,
+        description="Listed in CISA KEV; null when the catalogue was unavailable",
+    )
     withdrawn: str | None = Field(default=None, description="Retraction timestamp, if withdrawn")
     published: str | None = Field(default=None, description="Publication timestamp")
     modified: str | None = Field(default=None, description="Last-modified timestamp")
@@ -765,7 +791,11 @@ class CVEInfo(BaseModel):
         description: Human-readable vulnerability description.
         cvss: CVSS scoring information.
         epss: Exploit Prediction Scoring System score (0.0 -- 100.0).
-        kev_status: Whether the CVE is in CISA's Known Exploited Vulnerabilities catalog.
+        epss_source: Health of the FIRST EPSS lookup; distinguishes an
+            authoritative no-score result from an unavailable source.
+        kev_status: Whether the CVE is in CISA's Known Exploited Vulnerabilities
+            catalog, or ``None`` when the catalogue could not be checked.
+        kev_source: Health of the CISA KEV catalogue lookup.
         cwes: List of associated CWE (Common Weakness Enumeration) identifiers.
         references: Dictionary of reference names to URLs.
         vendor: Affected vendor name.
@@ -781,7 +811,18 @@ class CVEInfo(BaseModel):
     epss: float | None = Field(
         default=None, ge=0.0, le=100.0, description="EPSS score (0-100)"
     )
-    kev_status: bool = Field(default=False, description="CISA KEV status")
+    epss_source: SourceHealth = Field(
+        default_factory=SourceHealth,
+        description="Health of the FIRST EPSS lookup",
+    )
+    kev_status: bool | None = Field(
+        default=None,
+        description="CISA KEV status; null means the catalogue was unavailable or not checked",
+    )
+    kev_source: SourceHealth = Field(
+        default_factory=SourceHealth,
+        description="Health of the CISA KEV catalogue lookup",
+    )
     cwes: list[str] = Field(default_factory=list, description="Associated CWEs")
     references: dict[str, str] = Field(default_factory=dict, description="Reference URLs")
     vendor: str | None = Field(default=None, description="Vendor name")
@@ -823,7 +864,9 @@ class CVEInfo(BaseModel):
             severity=data.get("severity", "UNKNOWN"),
             vector_string=data.get("vector_string"),
         )
-        epss_raw = data.get("epss") or data.get("epss_score")
+        epss_raw = data.get("epss")
+        if epss_raw is None:
+            epss_raw = data.get("epss_score")
         state_raw = str(data.get("state", "UNKNOWN")).upper()
         cwes_raw = data.get("cwe") or data.get("cwes") or []
         if isinstance(cwes_raw, str):
@@ -834,12 +877,29 @@ class CVEInfo(BaseModel):
         except ValueError:
             state = CVEState.UNKNOWN
 
+        kev_raw = data.get("kev", data.get("kev_status"))
+        if isinstance(kev_raw, bool):
+            kev_status: bool | None = kev_raw
+        elif kev_raw is None or str(kev_raw).strip().lower() in {"", "n/a", "unknown"}:
+            kev_status = None
+        else:
+            kev_status = str(kev_raw).strip().lower() in {"yes", "true", "1"}
+
+        kev_source = data.get("kev_source")
+        if kev_source is None and kev_status is not None:
+            kev_source = SourceHealth(status=SourceHealthStatus.OK, category="ok")
+        epss_source = data.get("epss_source")
+        if epss_source is None and epss_raw is not None:
+            epss_source = SourceHealth(status=SourceHealthStatus.OK, category="ok")
+
         return cls(
             id=data.get("cve_id", "CVE-0000-00000"),
             description=data.get("description"),
             cvss=cvss,
             epss=epss_raw,
-            kev_status=str(data.get("kev", "No")).lower() in ("yes", "true"),
+            epss_source=epss_source or SourceHealth(),
+            kev_status=kev_status,
+            kev_source=kev_source or SourceHealth(),
             cwes=cwes_raw,
             references=data.get("references", {}),
             vendor=data.get("vendor") or "N/A",
@@ -859,13 +919,17 @@ class RecentExploitResult(BaseModel):
 
     Attributes:
         cve_info: Core CVE metadata and scoring.
-        has_poc: Whether at least one PoC/exploit was found.
+        has_poc: Whether at least one PoC/exploit was found, or ``None`` when
+            the PoC sources could not be checked.
         poc_sources: List of sources where PoCs were discovered.
         discovered_at: Timestamp when the result was discovered.
     """
 
     cve_info: CVEInfo = Field(..., description="CVE information")
-    has_poc: bool = Field(default=False, description="Whether a PoC is available")
+    has_poc: bool | None = Field(
+        default=None,
+        description="Whether a PoC is available; null means source checks were inconclusive",
+    )
     poc_sources: list[ExploitSource] = Field(default_factory=list, description="PoC sources found")
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None), description="Discovery timestamp")
 
@@ -881,6 +945,7 @@ class ReportEntry(BaseModel):
         exploits: List of discovered exploit code sources.
         labs: List of available lab/CTF environments.
         bb_reports: List of bug bounty write-ups.
+        sources: Per-upstream health records for every discovery source.
         generated_at: Timestamp when the report was generated.
     """
 
@@ -889,6 +954,9 @@ class ReportEntry(BaseModel):
     labs: list[LabEnvironment] = Field(default_factory=list, description="Lab environments")
     bb_reports: list[BugBountyReport] = Field(
         default_factory=list, description="Bug bounty reports"
+    )
+    sources: list[dict[str, Any]] = Field(
+        default_factory=list, description="Per-upstream discovery source health"
     )
     generated_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None), description="Report generation timestamp"

@@ -11,8 +11,7 @@ Invariants locked in here:
   * A :class:`RateLimitError` from the GitHub API PROPAGATES — a rate-limited
     GitHub must never be read as "no PoCs found".
   * An :class:`OfflineError` likewise PROPAGATES.
-  * An :class:`HTTPError` on the Nomi-sec path falls back to TrickestCVE via
-    ``get_text`` and returns ``[]`` when the fallback is empty.
+  * A failed index remains visible even when the other sources are empty.
   * ``_exploit_from_nomi`` returns ``None`` when ``full_name`` is missing.
 """
 
@@ -25,7 +24,7 @@ import pytest
 
 from pocmap.clients.github_client import DEFAULT_ENRICH_LIMIT, GitHubClient
 from pocmap.models import ExploitSource
-from pocmap.utils.http import HTTPError, OfflineError, RateLimitError
+from pocmap.utils.http import FetchStatus, HTTPError, OfflineError, RateLimitError
 
 
 def _nomi_repos(*star_counts: int) -> list[dict[str, Any]]:
@@ -45,15 +44,15 @@ def _nomi_repos(*star_counts: int) -> list[dict[str, Any]]:
 def _client_returning(nomi_payload: list[dict[str, Any]]) -> GitHubClient:
     """A GitHubClient whose mock returns ``nomi_payload`` for the Nomi-sec URL.
 
-    Any subsequent per-repo metadata lookup (``/repos/...``) returns an empty
-    dict, so language enrichment degrades to "N/A" without extra network work.
+    Any subsequent per-repo metadata lookup (``/repos/...``) returns ``None``
+    (the HTTP client's 404 contract), so language enrichment records "N/A".
     """
     http = MagicMock()
 
     def fake_get_json(url: str, **_: Any) -> Any:
         if url.endswith(".json"):
             return nomi_payload
-        return {}
+        return None
 
     http.get_json.side_effect = fake_get_json
     return GitHubClient(http_client=http)
@@ -65,6 +64,17 @@ def test_search_pocs_sorted_by_stars_descending() -> None:
 
     assert [ex.stars for ex in result] == [50, 5]
     assert all(ex.source == ExploitSource.GITHUB for ex in result)
+
+
+def test_search_pocs_with_detail_returns_atomic_diagnostics() -> None:
+    """Search diagnostics travel with their result instead of mutable client state."""
+    client = _client_returning(_nomi_repos(5))
+
+    result = client.search_pocs_with_detail("CVE-2021-44228")
+
+    assert len(result.exploits) == 1
+    assert result.detail == "Results from Nomi-sec and/or TrickestCVE indexes"
+    assert result.status.status is FetchStatus.OK
 
 
 def test_rate_limit_error_propagates() -> None:
@@ -86,25 +96,88 @@ def test_offline_error_propagates() -> None:
         client.search_pocs("CVE-2021-44228")
 
 
-def test_http_error_falls_back_to_trickest_and_returns_empty() -> None:
-    """A Nomi-sec HTTPError falls back to TrickestCVE; empty indexes + empty Search -> []."""
+def test_http_error_falls_back_without_becoming_authoritative_empty() -> None:
+    """A failed index remains unavailable when the other sources are empty."""
     http = MagicMock()
 
     def fake_get_json(url: str, **_: Any) -> Any:
         if url.endswith(".json"):
             raise HTTPError("nomi down", status_code=500)
         if url.rstrip("/").endswith("/search/repositories"):
-            return {"total_count": 0, "items": []}
+            return {"total_count": 0, "incomplete_results": False, "items": []}
         return {}
 
     http.get_json.side_effect = fake_get_json
     http.get_text.return_value = ""
     client = GitHubClient(http_client=http)
 
-    result = client.search_pocs("CVE-2021-44228")
+    result = client.search_pocs_with_detail("CVE-2021-44228")
 
-    assert result == []
+    assert result.exploits == []
+    assert result.status.status is FetchStatus.ERROR
+    assert "nomi_sec" in result.status.detail
     http.get_text.assert_called_once()
+
+    with pytest.raises(HTTPError):
+        client.search_pocs("CVE-2021-44228")
+
+
+def test_trickest_http_failure_marks_github_discovery_degraded() -> None:
+    """A dead Trickest catalogue cannot become an authoritative empty index."""
+    http = MagicMock()
+
+    def fake_get_json(url: str, **_: Any) -> Any:
+        if url.endswith(".json"):
+            return []
+        if url.rstrip("/").endswith("/search/repositories"):
+            return {"total_count": 0, "incomplete_results": False, "items": []}
+        return None
+
+    http.get_json.side_effect = fake_get_json
+    http.get_text.side_effect = HTTPError("Trickest unavailable", status_code=503)
+
+    result = GitHubClient(http_client=http).search_pocs_with_detail("CVE-2021-44228")
+
+    assert result.exploits == []
+    assert result.status.status is FetchStatus.ERROR
+    assert "trickest:error" in result.status.detail
+
+
+def test_readme_operational_failure_propagates_without_trying_other_branch() -> None:
+    http = MagicMock()
+    http.get_text.side_effect = HTTPError("raw GitHub down", status_code=503)
+
+    with pytest.raises(HTTPError, match="raw GitHub down"):
+        GitHubClient(http_client=http).get_readme("https://github.com/example/poc")
+
+    assert http.get_text.call_count == 1
+
+
+def test_readme_two_true_missing_branches_returns_empty() -> None:
+    http = MagicMock()
+    # HTTPClient.get_text maps a true 404 to its empty-string default.
+    http.get_text.side_effect = ["", ""]
+
+    result = GitHubClient(http_client=http).get_readme(
+        "https://github.com/example/poc"
+    )
+
+    assert result == ""
+    assert http.get_text.call_count == 2
+
+
+def test_partial_github_results_retain_degraded_source_status() -> None:
+    """A useful result does not erase that another GitHub index failed."""
+    http = MagicMock()
+    http.get_json.side_effect = HTTPError("nomi down", status_code=500)
+    http.get_text.return_value = _TRICKEST_MD
+    client = GitHubClient(http_client=http)
+
+    result = client.search_pocs_with_detail("CVE-2021-44228", limit=1)
+
+    assert len(result.exploits) == 1
+    assert result.status.status is FetchStatus.ERROR
+    assert result.status.count == 1
 
 
 def test_nomi_entry_without_a_url_is_skipped() -> None:
@@ -238,7 +311,11 @@ def test_unlimited_search_bounds_enrichment_but_returns_everything() -> None:
         if url.endswith(".json"):
             return _nomi_repos(*range(9))
         repo_calls.append(url)
-        return {}
+        full_name = url.split("/repos/", 1)[-1]
+        return {
+            "html_url": f"https://github.com/{full_name}",
+            "language": "Python",
+        }
 
     http.get_json.side_effect = fake_get_json
     http.get_text.return_value = markdown
@@ -266,21 +343,78 @@ def test_trickest_only_entries_rank_below_nomi_sec_entries() -> None:
     assert urls[-1] == "https://github.com/t/mentions-it"
 
 
-def test_rate_limit_during_enrichment_propagates() -> None:
-    """A 429 mid-enrichment must not degrade to language="N/A" under an ok status."""
+def test_rate_limit_during_enrichment_retains_hits_and_degrades_status() -> None:
+    """Metadata throttling must not erase PoCs already found in an index."""
     http = MagicMock()
+    repo_calls = 0
 
     def fake_get_json(url: str, **_: Any) -> Any:
+        nonlocal repo_calls
         if url.endswith(".json"):
-            return _nomi_repos(5)
+            return _nomi_repos(5, 4)
+        repo_calls += 1
         raise RateLimitError("throttled", status_code=403)
 
     http.get_json.side_effect = fake_get_json
     http.get_text.return_value = ""
     client = GitHubClient(http_client=http)
 
-    with pytest.raises(RateLimitError):
-        client.search_pocs("CVE-2021-44228")
+    result = client.search_pocs_with_detail("CVE-2021-44228")
+
+    assert len(result.exploits) == 2
+    assert [exploit.stars for exploit in result.exploits] == [5, 4]
+    assert all(exploit.language is None for exploit in result.exploits)
+    assert result.status.status is FetchStatus.RATE_LIMITED
+    assert result.status.count == 2
+    assert "github_metadata" in result.status.detail
+    assert repo_calls == 1
+
+
+def test_http_failure_during_enrichment_retains_hits_and_degrades_status() -> None:
+    http = MagicMock()
+    repo_calls = 0
+
+    def fake_get_json(url: str, **_: Any) -> Any:
+        nonlocal repo_calls
+        if url.endswith(".json"):
+            return _nomi_repos(5, 4)
+        repo_calls += 1
+        raise HTTPError("metadata down", status_code=503)
+
+    http.get_json.side_effect = fake_get_json
+    http.get_text.return_value = ""
+    client = GitHubClient(http_client=http)
+
+    result = client.search_pocs_with_detail("CVE-2021-44228")
+
+    assert len(result.exploits) == 2
+    assert all(exploit.language is None for exploit in result.exploits)
+    assert result.status.status is FetchStatus.ERROR
+    assert "github_metadata" in result.status.detail
+    assert repo_calls == 2
+
+
+def test_malformed_nomi_payload_is_degraded_not_authoritative_empty() -> None:
+    http = MagicMock()
+
+    def fake_get_json(url: str, **_: Any) -> Any:
+        if url.endswith(".json"):
+            return {"message": "schema drift"}
+        if url.rstrip("/").endswith("/search/repositories"):
+            return {"total_count": 0, "incomplete_results": False, "items": []}
+        return {}
+
+    http.get_json.side_effect = fake_get_json
+    http.get_text.return_value = ""
+    client = GitHubClient(http_client=http)
+
+    result = client.search_pocs_with_detail("CVE-2021-44228")
+
+    assert result.exploits == []
+    assert result.status.status is FetchStatus.ERROR
+    assert "nomi_sec" in result.status.detail
+    nomi_call = next(call for call in http.get_json.call_args_list if call.args[0].endswith(".json"))
+    assert nomi_call.kwargs["raise_on_invalid_json"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -312,6 +446,8 @@ def _empty_index_client(
             if isinstance(search_payload, Exception):
                 raise search_payload
             return search_payload
+        if "/repos/" in url:
+            return dict(_SEARCH_ITEM)
         return {}
 
     http.get_json.side_effect = fake_get_json
@@ -322,7 +458,11 @@ def _empty_index_client(
 
 def test_github_search_fallback_when_indexes_empty() -> None:
     client, http = _empty_index_client(
-        search_payload={"total_count": 1, "items": [_SEARCH_ITEM]}
+        search_payload={
+            "total_count": 1,
+            "incomplete_results": False,
+            "items": [_SEARCH_ITEM],
+        }
     )
     result = client.search_pocs("CVE-2026-26832")
 
@@ -372,6 +512,114 @@ def test_github_search_http_error_propagates_when_indexes_empty() -> None:
         client.search_pocs("CVE-2026-26832")
 
 
+def test_github_search_incomplete_results_retains_hits_and_reports_partial() -> None:
+    client, _http = _empty_index_client(
+        search_payload={
+            "total_count": 1,
+            "incomplete_results": True,
+            "items": [_SEARCH_ITEM],
+        }
+    )
+
+    result = client.search_pocs_with_detail("CVE-2026-26832")
+
+    assert [exploit.url for exploit in result.exploits] == [
+        "https://github.com/zebbernCVE/CVE-2026-26832"
+    ]
+    assert result.status.status is FetchStatus.ERROR
+    assert result.status.category == "partial"
+    assert result.status.retryable is True
+    assert result.status.count == 1
+    assert "incomplete_results=true" in result.status.detail
+
+
+def test_github_search_incomplete_empty_results_are_not_authoritative_empty() -> None:
+    client, _http = _empty_index_client(
+        search_payload={
+            "total_count": 0,
+            "incomplete_results": True,
+            "items": [],
+        }
+    )
+
+    result = client.search_pocs_with_detail("CVE-2026-26832")
+
+    assert result.exploits == []
+    assert result.status.status is FetchStatus.ERROR
+    assert result.status.category == "partial"
+    assert result.status.retryable is True
+    assert result.status.count == 0
+
+
+@pytest.mark.parametrize("incomplete", [None, 0, 1, "false"])
+def test_github_search_requires_a_boolean_incomplete_results(
+    incomplete: object,
+) -> None:
+    payload: dict[str, object] = {"total_count": 0, "items": []}
+    if incomplete is not None:
+        payload["incomplete_results"] = incomplete
+    client, _http = _empty_index_client(search_payload=payload)  # type: ignore[arg-type]
+
+    result = client.search_pocs_with_detail("CVE-2026-26832")
+
+    assert result.exploits == []
+    assert result.status.status is FetchStatus.ERROR
+    assert "github_search" in result.status.detail
+
+
+@pytest.mark.parametrize("total_count", [None, True, -1, "0"])
+def test_github_search_requires_a_nonnegative_integer_total_count(
+    total_count: object,
+) -> None:
+    payload: dict[str, object] = {"incomplete_results": False, "items": []}
+    if total_count is not None:
+        payload["total_count"] = total_count
+    client, _http = _empty_index_client(search_payload=payload)  # type: ignore[arg-type]
+
+    result = client.search_pocs_with_detail("CVE-2026-26832")
+
+    assert result.exploits == []
+    assert result.status.status is FetchStatus.ERROR
+    assert "github_search" in result.status.detail
+
+
+def test_github_search_nonzero_total_with_no_items_is_partial_not_empty() -> None:
+    client, _http = _empty_index_client(
+        search_payload={
+            "total_count": 3,
+            "incomplete_results": False,
+            "items": [],
+        }
+    )
+
+    result = client.search_pocs_with_detail("CVE-2026-26832")
+
+    assert result.exploits == []
+    assert result.status.status is FetchStatus.ERROR
+    assert result.status.category == "partial"
+    assert result.status.retryable is True
+    assert "total_count=3" in result.status.detail
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"message": "schema drift"}, {"items": [1]}])
+def test_github_search_malformed_payload_is_degraded_not_empty(
+    payload: object,
+) -> None:
+    client, http = _empty_index_client(search_payload=payload)  # type: ignore[arg-type]
+
+    result = client.search_pocs_with_detail("CVE-2026-26832")
+
+    assert result.exploits == []
+    assert result.status.status is FetchStatus.ERROR
+    assert "github_search" in result.status.detail
+    search_call = next(
+        call
+        for call in http.get_json.call_args_list
+        if call.args[0].rstrip("/").endswith("/search/repositories")
+    )
+    assert search_call.kwargs["raise_on_invalid_json"] is True
+
+
 def test_github_search_retries_unauthenticated_after_401() -> None:
     """A bad MCP PAT must not wipe public Search results."""
     http = MagicMock()
@@ -386,7 +634,11 @@ def test_github_search_retries_unauthenticated_after_401() -> None:
             calls.append(authorized)
             if authorized:
                 raise HTTPError("Bad credentials", status_code=401)
-            return {"total_count": 1, "items": [_SEARCH_ITEM]}
+            return {
+                "total_count": 1,
+                "incomplete_results": False,
+                "items": [_SEARCH_ITEM],
+            }
         return {}
 
     http.get_json.side_effect = fake_get_json
@@ -411,6 +663,8 @@ def test_github_search_rejects_prefix_cve_false_positives() -> None:
     """CVE-2026-3141 must not accept a CVE-2026-31413 Search hit."""
     client, _http = _empty_index_client(
         search_payload={
+            "total_count": 1,
+            "incomplete_results": False,
             "items": [
                 {
                     "full_name": "Rat5ak/CVE-2026-31413-BPF-Container-Escape",
@@ -430,6 +684,8 @@ def test_github_search_rejects_prefix_cve_false_positives() -> None:
 def test_github_search_filters_aggregator_hits() -> None:
     client, _http = _empty_index_client(
         search_payload={
+            "total_count": 2,
+            "incomplete_results": False,
             "items": [
                 {
                     "full_name": "nomi-sec/PoC-in-GitHub",

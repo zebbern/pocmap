@@ -24,7 +24,8 @@ def _format_cve_text(data: dict[str, Any]) -> str:
     if epss is not None:
         lines.append(f"EPSS: {epss:.4f}")
     kev = data.get("kev_status")
-    lines.append(f"KEV: {'in_kev' if kev else 'not_in_kev'}")
+    kev_label = "in_kev" if kev is True else "not_in_kev" if kev is False else "unknown"
+    lines.append(f"KEV: {kev_label}")
     cwes = data.get("cwes", [])
     if cwes:
         lines.append(f"CWEs: {', '.join(cwes)}")

@@ -4,7 +4,7 @@ This is the offline persistence half of the **WATCH-DIFF** feature: it lets the
 CLI answer "what's new since last time" by snapshotting a query's result set to
 disk and diffing the current run against the previous one. It performs **no**
 network I/O and knows nothing about the CLI — the CLI layer wires it up as
-``load -> run query -> diff -> save``.
+``run query -> transactional update-and-diff``.
 
 Design
 ------
@@ -18,6 +18,8 @@ Design
   ``has_poc`` (see :class:`SnapshotRecord`).
 * **Atomic writes** — content is written to a temp file in the same directory
   and then :func:`os.replace`\\d into place (atomic, overwrites on Windows).
+* **Transactional diffs** — a per-query OS advisory lock serializes baseline
+  replacement across processes without blocking unrelated queries.
 * **Corruption-safe** — a missing or corrupt snapshot is treated as *no previous
   snapshot* (:meth:`SnapshotStore.load` returns ``None``); the engine never
   raises to its callers on read.
@@ -28,15 +30,11 @@ Design
 
 Example::
 
-    from pocmap.services.snapshot import (
-        diff_snapshots, load_snapshot, make_query_key, save_snapshot,
-    )
+    from pocmap.services.snapshot import make_query_key, update_snapshot_and_diff
 
     key = make_query_key("latest", {"since": "24h", "severity": ["CRITICAL"]})
-    previous = load_snapshot(key)            # None on the first ever run
     results = run_latest_query(...)          # list[RecentExploitResult]
-    diff = diff_snapshots(previous, [r.cve_info for r in results])
-    save_snapshot(key, results)
+    diff = update_snapshot_and_diff(key, results)
     if diff.is_empty:
         print("No changes since last run.")
     else:
@@ -49,13 +47,20 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import tempfile
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from pocmap.config import settings
 from pocmap.models import CVEInfo, RecentExploitResult, Severity
@@ -67,6 +72,7 @@ logger = logging.getLogger(__name__)
 # never collide with the HTTP response cache (``<cache_dir>/http``).
 _SNAPSHOT_SUBDIR = "snapshots"
 _ENTRY_SUFFIX = ".json"
+_LOCK_SUFFIX = ".lock"
 _SCHEMA_VERSION = 1
 
 # Default change-detection thresholds. CVSS is on the 0-10 scale; EPSS in this
@@ -114,16 +120,18 @@ class SnapshotRecord:
             or ``None`` when unknown.
         base_score: CVSS base score (0.0-10.0) or ``None``.
         epss: EPSS score on the 0-100 scale or ``None``.
-        kev_status: Whether the CVE is in the CISA KEV catalog.
-        has_poc: Whether at least one PoC/exploit was found for the CVE.
+        kev_status: Whether the CVE is in the CISA KEV catalog, or ``None``
+            when the KEV lookup was unavailable.
+        has_poc: Whether at least one PoC/exploit was found for the CVE, or
+            ``None`` when PoC sources could not be checked.
     """
 
     cve_id: str
     severity: str | None = None
     base_score: float | None = None
     epss: float | None = None
-    kev_status: bool = False
-    has_poc: bool = False
+    kev_status: bool | None = None
+    has_poc: bool | None = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict for this record."""
@@ -147,8 +155,12 @@ class SnapshotRecord:
             severity=_coerce_severity(data.get("severity")),
             base_score=_coerce_float(data.get("base_score")),
             epss=_coerce_float(data.get("epss")),
-            kev_status=bool(data.get("kev_status", False)),
-            has_poc=bool(data.get("has_poc", False)),
+            kev_status=_coerce_optional_bool(data.get("kev_status")),
+            has_poc=(
+                _coerce_optional_bool(data.get("has_poc"))
+                if "has_poc" in data
+                else False
+            ),
         )
 
 
@@ -259,6 +271,19 @@ def _coerce_float(value: Any) -> float | None:
         return None
 
 
+def _coerce_optional_bool(value: Any) -> bool | None:
+    """Return a stored boolean, preserving missing/invalid values as unknown."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes"}:
+            return True
+        if normalized in {"false", "0", "no"}:
+            return False
+    return None
+
+
 def _coerce_severity(value: Any) -> str | None:
     """Normalize a severity into its upper-case label string, or ``None``."""
     if value is None:
@@ -300,7 +325,7 @@ def _extract_record(item: SnapshotInput) -> SnapshotRecord:
     )
 
 
-def _from_cve_info(cve: CVEInfo, *, has_poc: bool) -> SnapshotRecord:
+def _from_cve_info(cve: CVEInfo, *, has_poc: bool | None) -> SnapshotRecord:
     """Build a record from a :class:`CVEInfo` model."""
     severity: str | None = None
     base_score: float | None = None
@@ -312,7 +337,7 @@ def _from_cve_info(cve: CVEInfo, *, has_poc: bool) -> SnapshotRecord:
         severity=severity,
         base_score=base_score,
         epss=_coerce_float(cve.epss),
-        kev_status=bool(cve.kev_status),
+        kev_status=cve.kev_status,
         has_poc=has_poc,
     )
 
@@ -331,8 +356,12 @@ def _from_mapping(data: Mapping[str, Any]) -> SnapshotRecord:
         severity=_coerce_severity(data.get("severity")),
         base_score=_coerce_float(data.get("base_score")),
         epss=_coerce_float(data.get("epss")),
-        kev_status=bool(data.get("kev_status", False)),
-        has_poc=bool(data.get("has_poc", False)),
+        kev_status=_coerce_optional_bool(data.get("kev_status")),
+        has_poc=(
+            _coerce_optional_bool(data.get("has_poc"))
+            if "has_poc" in data
+            else False
+        ),
     )
 
 
@@ -385,6 +414,10 @@ class SnapshotStore:
                 outside the snapshot directory (path traversal).
         """
         return Path(safe_path(f"{query_key}{_ENTRY_SUFFIX}", base_dir=str(self._dir)))
+
+    def lock_path_for(self, query_key: str) -> Path:
+        """Resolve the per-query advisory-lock path with traversal protection."""
+        return Path(safe_path(f"{query_key}{_LOCK_SUFFIX}", base_dir=str(self._dir)))
 
     def save(self, query_key: str, cves: Iterable[SnapshotInput]) -> Path:
         """Persist *cves* as the snapshot for *query_key*; return the file path.
@@ -452,6 +485,31 @@ class SnapshotStore:
                     records.append(record)
         return records
 
+    def update_and_diff(
+        self,
+        query_key: str,
+        cves: Iterable[SnapshotInput],
+        *,
+        cvss_delta: float = DEFAULT_CVSS_DELTA,
+        epss_delta: float = DEFAULT_EPSS_DELTA,
+    ) -> SnapshotDiff:
+        """Atomically replace one query baseline and return its delta.
+
+        The per-query advisory lock serializes the complete load/save/diff
+        transaction across processes. Different query keys use different lock
+        files and remain independent.
+        """
+        with self._query_lock(query_key):
+            previous = self.load(query_key)
+            self.save(query_key, cves)
+            current = self.load(query_key) or []
+            return diff_snapshots(
+                previous,
+                current,
+                cvss_delta=cvss_delta,
+                epss_delta=epss_delta,
+            )
+
     def clear(self, query_key: str | None = None) -> int:
         """Delete one snapshot (by *query_key*) or all of them.
 
@@ -481,6 +539,46 @@ class SnapshotStore:
         return removed
 
     # -- internals ----------------------------------------------------------
+
+    @contextmanager
+    def _query_lock(self, query_key: str) -> Iterator[None]:
+        """Hold an OS advisory lock for one query until the context exits."""
+        path = self.lock_path_for(query_key)
+        self._dir.mkdir(parents=True, exist_ok=True)
+        with path.open("a+b") as handle:
+            self._ensure_lock_byte(handle)
+            self._acquire_lock(handle)
+            try:
+                yield
+            finally:
+                self._release_lock(handle)
+
+    @staticmethod
+    def _ensure_lock_byte(handle: BinaryIO) -> None:
+        """Ensure Windows has one byte to lock, then position at that byte."""
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+
+    @staticmethod
+    def _acquire_lock(handle: BinaryIO) -> None:
+        """Block until this process owns the lock file."""
+        handle.seek(0)
+        if sys.platform == "win32":
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+    @staticmethod
+    def _release_lock(handle: BinaryIO) -> None:
+        """Release a lock previously acquired by :meth:`_acquire_lock`."""
+        handle.seek(0)
+        if sys.platform == "win32":
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def _atomic_write(self, path: Path, envelope: dict[str, Any]) -> None:
         """Write *envelope* as JSON to *path* atomically (temp file + replace)."""
@@ -516,7 +614,11 @@ def _detect_changes(
     """Return the reasons *current* differs meaningfully from *previous*."""
     reasons: list[ChangeReason] = []
 
-    if previous.kev_status != current.kev_status:
+    if (
+        isinstance(previous.kev_status, bool)
+        and isinstance(current.kev_status, bool)
+        and previous.kev_status != current.kev_status
+    ):
         reasons.append(
             ChangeReason.KEV_GAINED if current.kev_status else ChangeReason.KEV_LOST
         )
@@ -542,7 +644,7 @@ def _detect_changes(
     ):
         reasons.append(ChangeReason.EPSS_JUMPED)
 
-    if not previous.has_poc and current.has_poc:
+    if previous.has_poc is False and current.has_poc is True:
         reasons.append(ChangeReason.POC_GAINED)
 
     return reasons
@@ -649,3 +751,20 @@ def load_snapshot(
     Convenience wrapper over :meth:`SnapshotStore.load`.
     """
     return SnapshotStore(cache_dir).load(query_key)
+
+
+def update_snapshot_and_diff(
+    query_key: str,
+    cves: Iterable[SnapshotInput],
+    *,
+    cache_dir: Path | str | None = None,
+    cvss_delta: float = DEFAULT_CVSS_DELTA,
+    epss_delta: float = DEFAULT_EPSS_DELTA,
+) -> SnapshotDiff:
+    """Atomically replace one query baseline and return its delta."""
+    return SnapshotStore(cache_dir).update_and_diff(
+        query_key,
+        cves,
+        cvss_delta=cvss_delta,
+        epss_delta=epss_delta,
+    )

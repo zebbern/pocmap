@@ -113,7 +113,8 @@ def _build_html_report(
             parts.append('        </div>')
         parts.append('        <div class="score-card">')
         parts.append('          <div>KEV Status</div>')
-        kev = "IN KEV" if cve.get("kev_status") else "Not in KEV"
+        kev_status = cve.get("kev_status")
+        kev = "IN KEV" if kev_status is True else "Not in KEV" if kev_status is False else "Unknown"
         parts.append(f'          <div class="score-value">{kev}</div>')
         parts.append('        </div>')
         parts.append('      </div>')

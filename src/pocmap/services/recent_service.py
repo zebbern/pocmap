@@ -25,7 +25,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from itertools import zip_longest
-from typing import Any
+from typing import Any, NamedTuple
 
 from pocmap.clients.cveorg_client import CVEOrgClient
 from pocmap.clients.github_client import GitHubClient
@@ -38,6 +38,8 @@ from pocmap.models import (
     ExploitSource,
     RecentExploitResult,
     Severity,
+    SourceHealth,
+    SourceHealthStatus,
 )
 from pocmap.services.cve_service import (
     _affected_from_nvd,
@@ -45,20 +47,60 @@ from pocmap.services.cve_service import (
     _prioritize_affected,
 )
 from pocmap.utils.http import (
+    FetchStatus,
     HTTPClient,
     HTTPError,
     OfflineError,
     RateLimitError,
+    SourceStatus,
+    categorize_exception,
     is_programming_error,
 )
 from pocmap.utils.product_fallback import infer_vendor_product
 
 logger = logging.getLogger(__name__)
 
-# NVD API pagination parameters
-# NVD allows resultsPerPage=100 with an API key, but only 20 without.
-_NVD_RESULTS_PER_PAGE_NO_KEY: int = 20
-_NVD_RESULTS_PER_PAGE_WITH_KEY: int = 100
+# NVD API request limits
+_NVD_MAX_RESULTS_PER_PAGE: int = 2000
+_NVD_MAX_DATE_RANGE: timedelta = timedelta(days=120)
+_NVD_WINDOW_STEP: timedelta = timedelta(milliseconds=1)
+
+
+def _nvd_datetime(value: datetime) -> datetime:
+    """Normalize a UTC timestamp to NVD's millisecond precision."""
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.replace(microsecond=(value.microsecond // 1000) * 1000)
+
+
+def _format_nvd_datetime(value: datetime) -> str:
+    """Format a normalized UTC timestamp for NVD's date query parameters."""
+    return (
+        value.strftime("%Y-%m-%dT%H:%M:%S")
+        + f".{value.microsecond // 1000:03d}+00:00"
+    )
+
+
+def _nvd_date_windows(
+    pub_start: datetime, pub_end: datetime
+) -> list[tuple[str, str]]:
+    """Split a publication range into non-overlapping NVD-sized windows."""
+    start = _nvd_datetime(pub_start)
+    end = _nvd_datetime(pub_end)
+    if start > end:
+        raise ValueError("NVD publication start cannot be after end")
+
+    windows: list[tuple[str, str]] = []
+    cursor = start
+    while cursor <= end:
+        window_end = min(cursor + _NVD_MAX_DATE_RANGE, end)
+        windows.append(
+            (_format_nvd_datetime(cursor), _format_nvd_datetime(window_end))
+        )
+        if window_end == end:
+            break
+        cursor = window_end + _NVD_WINDOW_STEP
+    return windows
 
 # Severity mapping from CLI-friendly strings to NVD API values
 _SEVERITY_MAP: dict[str, str] = {
@@ -67,6 +109,13 @@ _SEVERITY_MAP: dict[str, str] = {
     "medium": "MEDIUM",
     "low": "LOW",
 }
+
+
+class RecentFindResult(NamedTuple):
+    """Recent CVEs and the diagnostics produced by that exact call."""
+
+    results: list[RecentExploitResult]
+    filter_stats: dict[str, Any]
 
 
 class RecentService:
@@ -100,8 +149,6 @@ class RecentService:
         self._github = github_client or GitHubClient()
         self._client = http_client or HTTPClient(headers=settings.nvd_headers)
         self._cveorg = cveorg_client or CVEOrgClient()
-        # Populated by the latest :meth:`find_recent_cves` call for MCP explainability.
-        self.last_filter_stats: dict[str, Any] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -119,6 +166,31 @@ class RecentService:
         sort: str = "cve_date",
         limit: int = 50,
     ) -> list[RecentExploitResult]:
+        """Return recent CVEs while preserving the historical list-only API."""
+        return self.find_recent_cves_with_stats(
+            since=since,
+            from_date=from_date,
+            to_date=to_date,
+            severity=severity,
+            kev_only=kev_only,
+            min_epss=min_epss,
+            only_with_poc=only_with_poc,
+            sort=sort,
+            limit=limit,
+        ).results
+
+    def find_recent_cves_with_stats(
+        self,
+        since: str | None = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        severity: list[str] | None = None,
+        kev_only: bool = False,
+        min_epss: float | None = None,
+        only_with_poc: bool = False,
+        sort: str = "cve_date",
+        limit: int = 50,
+    ) -> RecentFindResult:
         """Find recently published CVEs with exploit intelligence.
 
         Time window resolution (in order of precedence):
@@ -140,8 +212,8 @@ class RecentService:
             limit: Maximum number of results to return (1--100).
 
         Returns:
-            List of :class:`RecentExploitResult` objects, sorted according
-            to the *sort* parameter.
+            A :class:`RecentFindResult` containing the sorted results and the
+            filter diagnostics produced by this same call.
 
         Raises:
             ValueError: If *since* format is invalid or *limit* is out of range.
@@ -186,13 +258,16 @@ class RecentService:
         # Clamp limit
         limit = max(1, min(100, limit))
 
-        # NVD's cvssV3Severity filter is imperfect (returns non-matching rows;
-        # displayed CVSS may be v4 with a different band). PoC filtering also
-        # drops most brand-new CVEs. Oversample the window so post-filters can
-        # still fill ``limit``.
-        fetch_limit = limit
-        if nvd_severities or only_with_poc:
-            fetch_limit = min(100, max(limit * 5, limit))
+        # Tail-seeking is authoritative only for pure publication-date ranking.
+        # Any local filter or non-date ranking must inspect the whole window
+        # before applying the caller's output limit.
+        requires_full_scan = bool(
+            nvd_severities
+            or only_with_poc
+            or (min_epss is not None and min_epss > 0)
+            or sort != "cve_date"
+        )
+        fetch_limit: int | None = None if requires_full_scan else limit
 
         logger.info(
             "Fetching recent CVEs from %s to %s (severity=%s, kev_only=%s)",
@@ -203,13 +278,19 @@ class RecentService:
         )
 
         # Fetch raw CVEs from NVD
+        nvd_partial_statuses: list[SourceStatus] = []
         raw_vulns = self._fetch_recent_from_nvd(
             pub_start=pub_start,
             pub_end=pub_end,
             severity=nvd_severities,
             kev_only=kev_only,
             limit=fetch_limit,
+            partial_statuses=nvd_partial_statuses,
         )
+
+        source_statuses = [
+            self._nvd_source_status(raw_vulns, nvd_partial_statuses)
+        ]
 
         filter_stats: dict[str, Any] = {
             "fetched": len(raw_vulns),
@@ -218,12 +299,13 @@ class RecentService:
             "after_poc": None,
             "returned": 0,
             "poc_check": None,
+            "sources": [status.to_dict() for status in source_statuses],
+            "complete": not nvd_partial_statuses,
         }
 
         if not raw_vulns:
             logger.info("No CVEs found in the specified time window")
-            self.last_filter_stats = filter_stats
-            return []
+            return RecentFindResult(results=[], filter_stats=filter_stats)
 
         # Convert raw NVD data to CVEInfo models, dropping failed conversions.
         # When a severity filter is active, prefer a matching CVSS metric for
@@ -234,6 +316,34 @@ class RecentService:
             for v in raw_vulns
         ]
         cve_infos: list[CVEInfo] = [c for c in converted if c is not None]
+        conversion_failures = len(raw_vulns) - len(cve_infos)
+        if conversion_failures:
+            previous = source_statuses[0]
+            conversion_detail = (
+                f"{conversion_failures} of {len(raw_vulns)} NVD CVE rows "
+                "could not be converted"
+            )
+            source_statuses[0] = SourceStatus(
+                name="nvd",
+                status=(
+                    previous.status
+                    if previous.status
+                    in {FetchStatus.ERROR, FetchStatus.RATE_LIMITED}
+                    else FetchStatus.ERROR
+                ),
+                count=len(cve_infos),
+                category=(
+                    previous.category
+                    if previous.category != "ok"
+                    else "invalid_response"
+                ),
+                retryable=previous.retryable,
+                detail=(
+                    f"{previous.detail}; {conversion_detail}"
+                    if previous.detail
+                    else conversion_detail
+                ),
+            )
 
         # Keep a CVE if *any* CVSS metric matches the requested severity (recall),
         # not only the newest/displayed band. Drop NVD false positives that have
@@ -254,19 +364,38 @@ class RecentService:
         # for the whole result set, not a call per CVE, and leaving them unset
         # made `epss` null and `kev_status` false on every row — breaking
         # `sort="epss"` and contradicting the documented response shape.
-        cve_infos = self._enrich_epss(cve_infos)
+        cve_infos = self._enrich_epss(
+            cve_infos,
+            required=min_epss is not None and min_epss > 0,
+            source_statuses=source_statuses,
+        )
         cve_infos = self._enrich_kev(cve_infos)
+        source_statuses.append(self._kev_source_status(cve_infos))
+        filter_stats["sources"] = [status.to_dict() for status in source_statuses]
+        filter_stats["complete"] = all(
+            status.status not in {FetchStatus.ERROR, FetchStatus.RATE_LIMITED}
+            for status in source_statuses
+        )
 
         if min_epss is not None and min_epss > 0:
             cve_infos = self._filter_by_epss(cve_infos, min_epss)
         filter_stats["after_epss"] = len(cve_infos)
 
         # Apply PoC filter
+        poc_results: dict[str, tuple[bool | None, list[ExploitSource]]] = {}
         if only_with_poc:
-            cve_infos, poc_check = self._filter_by_poc(cve_infos)
+            cve_infos, poc_check, poc_results = self._filter_by_poc(cve_infos)
             filter_stats["poc_check"] = poc_check
             filter_stats["after_poc"] = len(cve_infos)
         else:
+            filter_stats["poc_check"] = {
+                "ok": 0,
+                "empty": 0,
+                "error": 0,
+                "rate_limited": 0,
+                "offline": 0,
+                "unknown": 0,
+            }
             filter_stats["after_poc"] = len(cve_infos)
 
         # Sort results
@@ -275,7 +404,18 @@ class RecentService:
         # Build final results with PoC discovery
         results: list[RecentExploitResult] = []
         for cve_info in cve_infos[:limit]:
-            has_poc, poc_sources = self._check_poc_sources(cve_info.id)
+            if cve_info.id in poc_results:
+                has_poc, poc_sources = poc_results[cve_info.id]
+            else:
+                has_poc, poc_sources = self._check_poc_sources(cve_info.id)
+                poc_check = filter_stats["poc_check"]
+                if isinstance(poc_check, dict):
+                    if has_poc is True:
+                        poc_check["ok"] += 1
+                    elif has_poc is False:
+                        poc_check["empty"] += 1
+                    else:
+                        poc_check["unknown"] += 1
             results.append(
                 RecentExploitResult(
                     cve_info=cve_info,
@@ -285,9 +425,14 @@ class RecentService:
             )
 
         filter_stats["returned"] = len(results)
-        self.last_filter_stats = filter_stats
+        final_poc_check = filter_stats.get("poc_check")
+        if (
+            isinstance(final_poc_check, dict)
+            and int(final_poc_check.get("unknown", 0)) > 0
+        ):
+            filter_stats["complete"] = False
         logger.info("Returning %d recent CVE results", len(results))
-        return results
+        return RecentFindResult(results=results, filter_stats=filter_stats)
 
     # ------------------------------------------------------------------
     # Time parsing
@@ -347,7 +492,8 @@ class RecentService:
         pub_end: datetime,
         severity: list[str] | None = None,
         kev_only: bool = False,
-        limit: int = 50,
+        limit: int | None = 50,
+        partial_statuses: list[SourceStatus] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch recent CVEs from the NVD API.
 
@@ -358,20 +504,17 @@ class RecentService:
             pub_end: End of publication date range (UTC).
             severity: Optional list of CVSS severity filters.
             kev_only: Only include CISA KEV entries.
-            limit: Maximum number of CVEs to return.
+            limit: Maximum candidates to retain for publication-date ranking.
+                *None* scans the complete requested window.
 
         Returns:
             List of raw vulnerability dictionaries from the NVD API.
         """
-        # NVD expects ISO-8601 format with timezone
-        pub_start_str = pub_start.strftime("%Y-%m-%dT%H:%M:%S.000") + "+00:00"
-        pub_end_str = pub_end.strftime("%Y-%m-%dT%H:%M:%S.000") + "+00:00"
-
-        # Choose safe page size based on API key availability
+        windows = _nvd_date_windows(pub_start, pub_end)
         results_per_page = (
-            _NVD_RESULTS_PER_PAGE_WITH_KEY
-            if settings.nvd_api_key
-            else _NVD_RESULTS_PER_PAGE_NO_KEY
+            _NVD_MAX_RESULTS_PER_PAGE
+            if limit is None
+            else max(1, min(_NVD_MAX_RESULTS_PER_PAGE, limit))
         )
 
         # NVD's cvssV3Severity parameter only accepts a SINGLE severity per
@@ -380,35 +523,36 @@ class RecentService:
         # severity (or none) behaves exactly as a single paginated fetch.
         queries: list[str | None] = list(severity) if severity else [None]
 
-        per_severity: list[list[dict[str, Any]]] = [
-            self._fetch_nvd_window(
-                pub_start_str,
-                pub_end_str,
-                sev,
-                kev_only,
-                results_per_page,
-                limit,
-            )
-            for sev in queries
-        ]
-
-        if len(per_severity) == 1:
-            return per_severity[0][:limit]
-
-        # Interleave per-severity results so each requested severity is
-        # fairly represented, de-duplicating by CVE id and capping at *limit*.
         merged: dict[str, dict[str, Any]] = {}
-        for group in zip_longest(*per_severity):
-            for cve_data in group:
-                if not cve_data:
-                    continue
-                cve_id = cve_data.get("id")
-                if cve_id and cve_id not in merged:
-                    merged[cve_id] = cve_data
-            if len(merged) >= limit:
+        # With pure date ranking, newest windows can satisfy the global limit
+        # without querying older windows. Full-scan callers retain chronological
+        # order here and apply their ranking only after every window is merged.
+        ordered_windows = reversed(windows) if limit is not None else iter(windows)
+        for pub_start_str, pub_end_str in ordered_windows:
+            per_severity = [
+                self._fetch_nvd_window(
+                    pub_start_str,
+                    pub_end_str,
+                    sev,
+                    kev_only,
+                    results_per_page,
+                    limit,
+                    partial_statuses,
+                )
+                for sev in queries
+            ]
+            for group in zip_longest(*per_severity):
+                for cve_data in group:
+                    if not cve_data:
+                        continue
+                    cve_id = cve_data.get("id")
+                    if isinstance(cve_id, str) and cve_id not in merged:
+                        merged[cve_id] = cve_data
+            if limit is not None and len(merged) >= limit:
                 break
 
-        return list(merged.values())[:limit]
+        rows = list(merged.values())
+        return rows if limit is None else rows[:limit]
 
     def _fetch_nvd_window(
         self,
@@ -417,7 +561,8 @@ class RecentService:
         severity: str | None,
         kev_only: bool,
         results_per_page: int,
-        limit: int,
+        limit: int | None,
+        partial_statuses: list[SourceStatus] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch a single paginated NVD window, optionally filtered by one severity.
 
@@ -428,15 +573,36 @@ class RecentService:
                 or *None* for no severity filter.
             kev_only: Only include CISA KEV entries.
             results_per_page: NVD page size.
-            limit: Maximum number of CVEs to return.
+            limit: Maximum number of newest CVEs to return, or *None* to scan
+                the complete window.
 
         Returns:
             List of raw CVE dictionaries (at most *limit*).
         """
         all_vulns: list[dict[str, Any]] = []
         start_index = 0
+        expected_total: int | None = None
 
-        while len(all_vulns) < limit:
+        def record_partial(exc: BaseException) -> None:
+            if partial_statuses is None:
+                return
+            category, retryable = categorize_exception(exc)
+            partial_statuses.append(
+                SourceStatus(
+                    name="nvd",
+                    status=(
+                        FetchStatus.RATE_LIMITED
+                        if isinstance(exc, RateLimitError)
+                        else FetchStatus.ERROR
+                    ),
+                    count=len(all_vulns),
+                    category=category,
+                    retryable=retryable,
+                    detail=str(exc),
+                )
+            )
+
+        while limit is None or len(all_vulns) < limit:
             params: dict[str, str] = {
                 "pubStartDate": pub_start_str,
                 "pubEndDate": pub_end_str,
@@ -463,40 +629,106 @@ class RecentService:
                     NVD_API_BASE,
                     headers=headers,
                     params=params,
-                    default={},
+                    raise_on_invalid_json=True,
                 )
 
-                if not data:
-                    break
+                if (
+                    not isinstance(data, dict)
+                    or "vulnerabilities" not in data
+                    or not isinstance(data["vulnerabilities"], list)
+                ):
+                    raise HTTPError(
+                        "NVD returned an invalid response payload",
+                        url=NVD_API_BASE,
+                    )
 
-                vulnerabilities = data.get("vulnerabilities", [])
+                vulnerabilities = data["vulnerabilities"]
+                total_results = data.get("totalResults")
+                if (
+                    not isinstance(total_results, int)
+                    or isinstance(total_results, bool)
+                    or total_results < 0
+                ):
+                    raise HTTPError(
+                        "NVD returned an invalid totalResults value",
+                        url=NVD_API_BASE,
+                    )
+                if expected_total is not None and total_results != expected_total:
+                    raise HTTPError(
+                        "NVD totalResults changed during pagination",
+                        url=NVD_API_BASE,
+                    )
+                if (
+                    start_index > total_results
+                    or start_index + len(vulnerabilities) > total_results
+                ):
+                    raise HTTPError(
+                        "NVD vulnerabilities are inconsistent with totalResults",
+                        url=NVD_API_BASE,
+                    )
+
+                # Validate the complete page before retaining any rows. This
+                # keeps a malformed first page fatal and a malformed later page
+                # partial without accepting unvalidated rows from that page.
+                page_vulns: list[dict[str, Any]] = []
+                for wrapper in vulnerabilities:
+                    if not isinstance(wrapper, dict):
+                        raise HTTPError(
+                            "NVD returned an invalid vulnerability wrapper",
+                            url=NVD_API_BASE,
+                        )
+                    cve_data = wrapper.get("cve")
+                    if not isinstance(cve_data, dict):
+                        raise HTTPError(
+                            "NVD returned an invalid vulnerability wrapper",
+                            url=NVD_API_BASE,
+                        )
+                    cve_id = cve_data.get("id")
+                    if not isinstance(cve_id, str) or not cve_id:
+                        raise HTTPError(
+                            "NVD returned an invalid vulnerability wrapper CVE row",
+                            url=NVD_API_BASE,
+                        )
+                    page_vulns.append(cve_data)
+
+                if expected_total is None:
+                    expected_total = total_results
+                    if limit is not None:
+                        newest_start = max(total_results - limit, 0)
+                        if newest_start > 0:
+                            start_index = newest_start
+                            continue
+
                 if not vulnerabilities:
+                    if start_index < total_results:
+                        raise HTTPError(
+                            "NVD pagination ended before totalResults was reached",
+                            url=NVD_API_BASE,
+                        )
                     break
 
-                # Extract the raw CVE data from each vulnerability wrapper
-                for v in vulnerabilities:
-                    cve_data = v.get("cve", {})
-                    if cve_data:
-                        all_vulns.append(cve_data)
-
-                total_results = data.get("totalResults", 0)
-                if start_index + len(vulnerabilities) >= total_results:
-                    break
-                if len(vulnerabilities) < results_per_page:
-                    break
-
+                all_vulns.extend(page_vulns)
                 start_index += len(vulnerabilities)
+                if start_index >= total_results:
+                    break
 
-            except OfflineError:
-                # Offline cache-miss must surface, not degrade to an empty window
-                # (which would read as "no recent CVEs" instead of "offline").
-                raise
+            except OfflineError as exc:
+                if not all_vulns:
+                    raise
+                record_partial(exc)
+                logger.warning(
+                    "NVD cache unavailable after partial fetch (startIndex=%d): %s",
+                    start_index,
+                    exc,
+                )
+                break
             except RateLimitError as exc:
                 # A throttled upstream must surface as UPSTREAM_ERROR rather than
                 # masquerade as an empty window. Only re-raise when nothing has been
                 # collected yet; once we have partial pages, degrade gracefully.
                 if not all_vulns:
                     raise
+                record_partial(exc)
                 logger.warning(
                     "NVD API throttled after partial fetch (startIndex=%d): %s",
                     start_index,
@@ -504,8 +736,11 @@ class RecentService:
                 )
                 break
             except HTTPError as exc:
+                if not all_vulns:
+                    raise
+                record_partial(exc)
                 logger.warning(
-                    "NVD API request failed (startIndex=%d): %s",
+                    "NVD API request failed after partial fetch (startIndex=%d): %s",
                     start_index,
                     exc,
                 )
@@ -513,26 +748,64 @@ class RecentService:
             except Exception as exc:
                 if is_programming_error(exc):
                     raise
+                if not all_vulns:
+                    raise
+                record_partial(exc)
                 logger.error(
-                    "Unexpected error fetching from NVD: %s",
+                    "Unexpected error after partial NVD fetch: %s",
                     exc,
                 )
                 break
 
-        return all_vulns[:limit]
+        return all_vulns if limit is None else all_vulns[:limit]
+
+    @staticmethod
+    def _nvd_source_status(
+        raw_vulns: list[dict[str, Any]],
+        partial_statuses: list[SourceStatus],
+    ) -> SourceStatus:
+        """Summarize all NVD windows without sharing request state."""
+        if not partial_statuses:
+            return SourceStatus(
+                name="nvd",
+                status=FetchStatus.OK if raw_vulns else FetchStatus.EMPTY,
+                count=len(raw_vulns),
+            )
+        primary = next(
+            (
+                status
+                for status in partial_statuses
+                if status.status is FetchStatus.RATE_LIMITED
+            ),
+            partial_statuses[0],
+        )
+        return SourceStatus(
+            name="nvd",
+            status=primary.status,
+            count=len(raw_vulns),
+            category=primary.category,
+            retryable=any(status.retryable for status in partial_statuses),
+            detail=primary.detail,
+        )
 
     # ------------------------------------------------------------------
     # Filtering
     # ------------------------------------------------------------------
 
-    def _enrich_epss(self, cves: list[CVEInfo]) -> list[CVEInfo]:
+    def _enrich_epss(
+        self,
+        cves: list[CVEInfo],
+        *,
+        required: bool = False,
+        source_statuses: list[SourceStatus] | None = None,
+    ) -> list[CVEInfo]:
         """Populate the EPSS score on each CVE from the EPSS dataset.
 
         The NVD API does not return EPSS data, so scores are looked up via
         :meth:`CVEOrgClient.get_epss`, which is backed by a single cached
         bulk EPSS dataset (one download shared across all lookups). This is
-        only invoked when an EPSS filter is actually requested, so the extra
-        fetch is not paid on the common no-filter path.
+        invoked for every result set so the documented EPSS field and EPSS
+        sorting are populated even when no threshold filter is requested.
 
         Args:
             cves: List of CVEInfo objects (mutated in place).
@@ -540,15 +813,41 @@ class RecentService:
         Returns:
             The same list, with ``epss`` populated where available.
         """
+        try:
+            scores = self._cveorg.epss_scores()
+        except Exception as exc:
+            if is_programming_error(exc) or required:
+                raise
+            category, retryable = categorize_exception(exc)
+            logger.warning("EPSS catalogue enrichment failed: %s", exc)
+            if source_statuses is not None:
+                source_statuses.append(
+                    SourceStatus(
+                        name="epss",
+                        status=(
+                            FetchStatus.RATE_LIMITED
+                            if isinstance(exc, RateLimitError)
+                            else FetchStatus.ERROR
+                        ),
+                        count=sum(item.epss is not None for item in cves),
+                        category=category,
+                        retryable=retryable,
+                        detail=str(exc),
+                    )
+                )
+            return cves
         for cve in cves:
-            if cve.epss is not None:
-                continue
-            try:
-                cve.epss = self._cveorg.get_epss(cve.id)
-            except Exception as exc:  # pragma: no cover - defensive
-                if is_programming_error(exc) or isinstance(exc, OfflineError):
-                    raise
-                logger.debug("EPSS lookup failed for %s: %s", cve.id, exc)
+            if cve.epss is None:
+                cve.epss = scores.get(cve.id.upper())
+        if source_statuses is not None:
+            scored = sum(cve.epss is not None for cve in cves)
+            source_statuses.append(
+                SourceStatus(
+                    name="epss",
+                    status=FetchStatus.OK if scored else FetchStatus.EMPTY,
+                    count=scored,
+                )
+            )
         return cves
 
     def _enrich_kev(self, cves: list[CVEInfo]) -> list[CVEInfo]:
@@ -562,14 +861,57 @@ class RecentService:
         Backed by one cached catalogue download shared across every lookup, so
         enriching a 50-CVE page costs one fetch rather than 50.
         """
+        try:
+            kev_ids = self._cveorg.kev_ids()
+        except Exception as exc:  # pragma: no cover - defensive
+            if is_programming_error(exc):
+                raise
+            category, retryable = categorize_exception(exc)
+            logger.warning("CISA KEV enrichment failed: %s", exc)
+            source = SourceHealth(
+                status=SourceHealthStatus.ERROR,
+                category=category,
+                retryable=retryable,
+            )
+            for cve in cves:
+                cve.kev_status = None
+                cve.kev_source = source.model_copy()
+            return cves
+
         for cve in cves:
-            try:
-                cve.kev_status = self._cveorg.is_kev(cve.id)[0]
-            except Exception as exc:  # pragma: no cover - defensive
-                if is_programming_error(exc) or isinstance(exc, OfflineError):
-                    raise
-                logger.debug("KEV lookup failed for %s: %s", cve.id, exc)
+            cve.kev_status = cve.id.upper() in kev_ids
+            cve.kev_source = SourceHealth(status=SourceHealthStatus.OK, category="ok")
         return cves
+
+    @staticmethod
+    def _kev_source_status(cves: list[CVEInfo]) -> SourceStatus:
+        """Summarize the per-row KEV enrichment into request diagnostics."""
+        failed = next(
+            (
+                cve.kev_source
+                for cve in cves
+                if cve.kev_source.status is SourceHealthStatus.ERROR
+            ),
+            None,
+        )
+        if failed is not None:
+            return SourceStatus(
+                name="cisa_kev",
+                status=(
+                    FetchStatus.RATE_LIMITED
+                    if failed.category == "rate_limited"
+                    else FetchStatus.ERROR
+                ),
+                count=sum(cve.kev_status is True for cve in cves),
+                category=failed.category,
+                retryable=failed.retryable,
+            )
+        hits = sum(cve.kev_status is True for cve in cves)
+        return SourceStatus(
+            name="cisa_kev",
+            status=FetchStatus.OK if hits else FetchStatus.EMPTY,
+            count=hits,
+        )
 
     @staticmethod
     def _filter_by_epss(
@@ -598,7 +940,11 @@ class RecentService:
 
     def _filter_by_poc(
         self, cves: list[CVEInfo]
-    ) -> tuple[list[CVEInfo], dict[str, int]]:
+    ) -> tuple[
+        list[CVEInfo],
+        dict[str, int],
+        dict[str, tuple[bool | None, list[ExploitSource]]],
+    ]:
         """Filter CVEs to only those with known PoCs on GitHub.
 
         Performs a lightweight GitHub search for each CVE concurrently
@@ -609,44 +955,57 @@ class RecentService:
             cves: List of CVEInfo objects.
 
         Returns:
-            ``(kept_cves, poc_check_counts)`` where counts use keys
-            ``ok`` / ``empty`` / ``error`` / ``rate_limited``.
+            ``(kept_cves, poc_check_counts, poc_results)`` where counts use
+            ``ok`` / ``empty`` / ``error`` / ``rate_limited`` and the final
+            mapping reuses each retained CVE's lookup when building output.
         """
         result: list[CVEInfo] = []
+        poc_results: dict[str, tuple[bool | None, list[ExploitSource]]] = {}
         # ``unknown`` = retained after rate-limit (not dropped as "no PoC").
         poc_check = {
             "ok": 0,
             "empty": 0,
             "error": 0,
             "rate_limited": 0,
+            "offline": 0,
             "unknown": 0,
         }
 
-        def _check(cve: CVEInfo) -> tuple[CVEInfo | None, str]:
+        def _check(
+            cve: CVEInfo,
+        ) -> tuple[CVEInfo | None, str, tuple[bool | None, list[ExploitSource]]]:
             try:
                 pocs = self._github.search_pocs(cve.id)
                 if pocs:
-                    return cve, "ok"
-                return None, "empty"
+                    return cve, "ok", (True, [ExploitSource.GITHUB])
+                return None, "empty", (False, [])
             except RateLimitError:
                 # Keep the CVE: throttling ≠ "no public PoC". Callers see
                 # poc_check.unknown / rate_limited and treat has_poc cautiously.
-                return cve, "rate_limited"
+                return cve, "rate_limited", (None, [])
+            except OfflineError:
+                # Cached NVD results remain useful even when GitHub metadata
+                # is not cached. Preserve the row and make PoC state unknown.
+                return cve, "offline", (None, [])
             except Exception as exc:
-                if is_programming_error(exc) or isinstance(exc, OfflineError):
+                if is_programming_error(exc):
                     raise
                 logger.debug("PoC check failed for %s: %s", cve.id, exc)
-                return None, "error"
+                # A failed lookup is unknown, not evidence that no PoC exists.
+                # Keep the CVE so --only-with-poc preserves recall and expose
+                # the degraded check in filter_stats.
+                return cve, "error", (None, [])
 
         with ThreadPoolExecutor(max_workers=8) as executor:
             futures = {executor.submit(_check, cve): cve for cve in cves}
             for future in as_completed(futures):
-                cve_result, status = future.result()
+                cve_result, status, poc_result = future.result()
                 poc_check[status] = poc_check.get(status, 0) + 1
-                if status == "rate_limited":
+                if status in {"rate_limited", "offline", "error"}:
                     poc_check["unknown"] = poc_check.get("unknown", 0) + 1
                 if cve_result is not None:
                     result.append(cve_result)
+                    poc_results[cve_result.id] = poc_result
 
         logger.debug(
             "PoC filter: %d/%d CVEs have PoCs (checks=%s)",
@@ -654,7 +1013,7 @@ class RecentService:
             len(cves),
             poc_check,
         )
-        return result, poc_check
+        return result, poc_check, poc_results
 
     # ------------------------------------------------------------------
     # Sorting
@@ -720,7 +1079,9 @@ class RecentService:
     # Helpers
     # ------------------------------------------------------------------
 
-    def _check_poc_sources(self, cve_id: str) -> tuple[bool, list[ExploitSource]]:
+    def _check_poc_sources(
+        self, cve_id: str
+    ) -> tuple[bool | None, list[ExploitSource]]:
         """Check if a CVE has known PoCs and identify the sources.
 
         Args:
@@ -736,9 +1097,10 @@ class RecentService:
             if github_pocs:
                 sources.append(ExploitSource.GITHUB)
         except Exception as exc:
-            if is_programming_error(exc) or isinstance(exc, OfflineError):
+            if is_programming_error(exc):
                 raise
             logger.debug("GitHub PoC check failed for %s: %s", cve_id, exc)
+            return None, []
 
         # Note: Additional source checks (ExploitDB, Metasploit, Nuclei)
         # can be added here by leveraging the ExploitService
@@ -820,7 +1182,7 @@ class RecentService:
                 description=description or None,
                 cvss=cvss,
                 epss=None,  # EPSS not available from NVD directly
-                kev_status=False,  # KEV status requires separate lookup
+                kev_status=None,  # KEV status requires separate lookup
                 cwes=cwes,
                 references=references,
                 vendor=vendor or "N/A",

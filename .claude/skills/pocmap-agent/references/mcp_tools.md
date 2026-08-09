@@ -3,7 +3,7 @@
 All **22** MCP tools for vulnerability research, exploit discovery, and report generation.
 This file is the **canonical MCP / agent consumption guide** (not `AGENTS.md`).
 
-**Start the server:** `uvx --from pocmap[server] pocmap-mcp` (or installed `pocmap-mcp` /
+**Start the server:** `uvx --from 'pocmap[server]' pocmap-mcp` (or installed `pocmap-mcp` /
 `python -m pocmap.mcp_server`). Implementation: `src/pocmap/mcp/` (facade
 `src/pocmap/mcp_server.py`; `mcp.server.mcpserver.MCPServer`, mcp SDK 2.x). Tools
 return **dicts** (`structuredContent`), not JSON strings.
@@ -18,12 +18,15 @@ Common types: **Exploit**=`{source,url,title,language,stars,forks,rank,command,l
 `status` ∈ `ok|empty|rate_limited|error`;
 **Triage**=`{priority,reasons,next_actions}` (`priority` ∈ `critical|high|medium|low|info`);
 **ReportEntry**=`{cve_info,exploits,labs,bb_reports,sources,triage}`;
-**RecentExploitResult**=`{cve_info,has_poc,poc_sources,discovered_at}`.
+**RecentExploitResult**=`{cve_info,has_poc,poc_sources,discovered_at}` where
+`has_poc` is `true|false|null` (`null` means the source checks were inconclusive).
 
 > **Normalized CVE shape (all MCP CVE payloads).** `lookup_cve`,
 > `discover_product_cves`, `generate_json_report` entries, and
 > `find_recent_exploits` `cve_info` all use the MCP normalizer: `cvss.score`,
-> `epss_score` on a **0.0–1.0** scale, `references` as a **list**,
+> `epss_score` on a **0.0–1.0** scale plus `epss_source`, nullable `kev_status`
+> plus `kev_source`,
+> `references` as a **list**,
 > `affected_products`, plus **`triage`**. The `min_epss` *filter* on
 > `find_recent_exploits` stays on the **0–100** scale (input only).
 
@@ -35,13 +38,17 @@ Common types: **Exploit**=`{source,url,title,language,stars,forks,rank,command,l
 **When to use**: First step for any CVE investigation. Provides description, CVSS, EPSS, KEV, CWEs, references, vendor/product.
 **Parameters**:
 - `cve_id` (str, required): CVE identifier, e.g. `"CVE-2021-44228"`
-**Returns**: JSON with `id`, `description`, `cvss` (`version`, **`score`**, `severity`, `vector_string`), **`epss_score`** (0.0-1.0), `kev_status`, `cwes` (list), `references` (list), `vendor`, `product`, `affected_products` (list of `{vendor,product}`), `publication_date`, `state`.
+**Returns**: JSON with `id`, `description`, `cvss` (`version`, **`score`**, `severity`, `vector_string`), **`epss_score`** (0.0-1.0 or null), `epss_source` (`{status,category,retryable}`), `kev_status` (`true|false|null`), `kev_source` (`{status,category,retryable}`), `cwes` (list), `references` (list), `vendor`, `product`, `affected_products` (list of `{vendor,product}`), `publication_date`, `state`.
 **Example**:
 ```json
 {"id": "CVE-2021-44228", "description": "Apache Log4j2 JNDI...",
  "cvss": {"version": "3.1", "score": 10.0, "severity": "CRITICAL",
   "vector_string": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"},
- "epss_score": 0.975, "kev_status": true, "cwes": ["CWE-20", "CWE-400"],
+ "epss_score": 0.975,
+ "epss_source": {"status": "ok", "category": "ok", "retryable": false},
+ "kev_status": true,
+ "kev_source": {"status": "ok", "category": "ok", "retryable": false},
+ "cwes": ["CWE-20", "CWE-400"],
  "references": ["https://logging.apache.org/log4j/2.x/security.html"],
  "vendor": "Apache", "product": "Log4j2",
  "affected_products": [{"vendor": "apache", "product": "log4j"},
@@ -51,6 +58,10 @@ Common types: **Exploit**=`{source,url,title,language,stars,forks,rank,command,l
 > **Note**: the score key is `cvss.score`, not `cvss.base_score`, and the EPSS key is
 > `epss_score` on a 0.0-1.0 scale. `vendor`/`product` are only the *first* of
 > `affected_products` — check the full list to answer "does this affect X?".
+> `epss_score: null` with a healthy/empty `epss_source` means FIRST has no score;
+> degraded `epss_source` means the score could not be checked.
+> `kev_status: null` means CISA KEV was unavailable or not checked; inspect
+> `kev_source` and never interpret `null` as "not in KEV".
 > On failure the tool returns the error envelope instead (`error`, `error_type`,
 > `category`, `retryable`, `context`, `cve_id`).
 ### check_kev_status
@@ -58,16 +69,19 @@ Common types: **Exploit**=`{source,url,title,language,stars,forks,rank,command,l
 **When to use**: To determine exploitation risk. KEV means actively exploited in the wild.
 **Parameters**:
 - `cve_id` (str, required): CVE identifier
-**Returns**: JSON with `cve_id`, `kev_status` (bool), `in_kev_catalog` (bool, same value), `description` (what the KEV catalog is), `recommendation` (actionable text).
+**Returns**: JSON with `cve_id`, `kev_status` (`bool|null`), `in_kev_catalog` (`bool|null`, same value), `available` (bool), `source` (`{status,category,retryable}`), `description` (what the KEV catalog is), `recommendation` (actionable text).
 **Example**:
 ```json
 {"cve_id": "CVE-2021-44228", "kev_status": true, "in_kev_catalog": true,
+ "available": true, "source": {"status": "ok", "category": "ok", "retryable": false},
  "description": "CISA Known Exploited Vulnerabilities (KEV) catalog lists vulnerabilities that have been actively exploited in the wild.",
  "recommendation": "PRIORITIZE FOR IMMEDIATE PATCHING - this CVE is actively exploited."}
 ```
 > **Note**: there is no `date_added`, `due_date`, `vendor` or `product` here — the tool
-> reports membership only. On an upstream failure it returns the error envelope rather
-> than `kev_status: false`, so a `false` is a real "not in KEV".
+> reports membership only. An optional CISA failure returns `available: false`,
+> `kev_status: null`, and degraded `source` health so the otherwise valid CVE remains
+> usable. A direct operational failure can still use the error envelope. Only `false`
+> with a healthy source is a real "not in KEV".
 ### get_epss_score
 **Purpose**: Get the EPSS score for a CVE.
 **When to use**: To assess probability of exploitation in the next 30 days. Use alongside CVSS for risk prioritization.
@@ -234,39 +248,49 @@ is the nuclei invocation (`null` when the template path is unknown).
 **When to use**: When researching real-world exploitation or preparing bug bounty submissions.
 **Parameters**:
 - `cve_id` (str, required): CVE identifier
-**Returns**: JSON with `cve_id`, `total_count`, `reports` (list of **BugBountyReport**).
+**Returns**: JSON with `cve_id`, `total_count`, `reports` (list of
+**BugBountyReport**) and `sources` (per-catalogue health).
 **Example**:
 ```json
 {"cve_id": "CVE-2021-44228", "total_count": 1,
  "reports": [{"source": "hackerone",
   "url": "https://hackerone.com/reports/1425474",
-  "has_poc": true, "title": "Log4Shell RCE in Production"}]}
+  "has_poc": true, "title": "Log4Shell RCE in Production"}],
+ "sources": [{"source": "hackerone", "status": "ok", "count": 1,
+  "retryable": false}]}
 ```
 > **Note**: `source` is a lowercase enum value — `hackerone`, `pentesterland`,
 > `bugbounty_hunting`, or `other`.
+> `has_poc: null` means that optional PoC metadata was unavailable. Always read
+> `sources` before treating an empty `reports` list as authoritative.
 ### find_practice_labs
 **Purpose**: Find practice lab environments for a CVE.
 **When to use**: For hands-on practice in a safe, controlled environment.
 **Parameters**:
 - `cve_id` (str, required): CVE identifier
-**Returns**: JSON with `cve_id`, `total_count`, `labs` (list of **LabEnvironment**).
+**Returns**: JSON with `cve_id`, `total_count`, `labs` (list of
+**LabEnvironment**) and `sources` (per-catalogue health).
 **Example**:
 ```json
-{"cve_id": "CVE-2021-44228", "total_count": 2,
+{"cve_id": "CVE-2021-44228", "total_count": 1,
  "labs": [{"platform": "hackthebox", "name": "LogForge",
-  "url": "https://app.hackthebox.com/machines/LogForge"},
-]}
+  "url": "https://app.hackthebox.com/machines/LogForge"}],
+ "sources": [{"source": "hackthebox", "status": "ok", "count": 1,
+  "retryable": false}]}
 ```
 > **Note**: `platform` is a lowercase enum value — `vulhub`, `hackthebox` or `other`
 > (not `HackTheBox`). Match on the lowercase form. pocmap no longer queries TryHackMe;
 > its room index was never published, so every lookup returned a misleading "no room". `setup_instructions`
 > is *not* included here; use `find_vulhub_docker` for Docker setup steps.
+> Always read `sources` before treating an empty `labs` list as authoritative.
 ### find_vulhub_docker
 **Purpose**: Find a Vulhub Docker environment for a CVE.
 **When to use**: When you need a reproducible Docker-based lab for local testing.
 **Parameters**:
 - `cve_id` (str, required): CVE identifier
-**Returns**: JSON with `cve_id`, `found` (bool), `url` (str or `null`), and `setup_instructions` (`clone`, `navigate`, `start`, `stop` commands) when found.
+**Returns**: JSON with `cve_id`, `found` (bool), `url` (str or `null`),
+`sources`, and `setup_instructions` (`clone`, `navigate`, `start`, `stop`
+commands) when found. Catalogue failure is an error envelope, not `found: false`.
 **Example**:
 ```json
 {"cve_id": "CVE-2021-44228", "found": true,
@@ -274,7 +298,9 @@ is the nuclei invocation (`null` when the template path is unknown).
  "setup_instructions": {
   "clone": "git clone --depth 1 https://github.com/vulhub/vulhub.git",
   "navigate": "cd vulhub/log4j/CVE-2021-44228",
-  "start": "docker compose up -d", "stop": "docker compose down"}}
+  "start": "docker compose up -d", "stop": "docker compose down"},
+ "sources": [{"source": "vulhub", "status": "ok", "count": 1,
+  "retryable": false}]}
 ```
 ---
 ## Report Generation Tools
@@ -294,7 +320,8 @@ exploit sources (Metasploit/EDB/Nuclei first, then capped GitHub), labs, and bug
 `entries` (list of **ReportEntry**), and `errors` (list of `{cve_id, error}` for CVEs whose
 lookup failed). Each entry is
 `{cve_info, exploits, labs, bb_reports, sources, triage, exploit_trim}` —
-**always read `sources`** before treating an empty exploit list as "none found".
+**always read `sources`** (including `cisa_kev`) before treating an empty
+exploit list or nullable enrichment as an authoritative negative.
 Cold start can take 10–30s.
 **Example**:
 ```json
@@ -304,7 +331,9 @@ Cold start can take 10–30s.
    "cve_info": {"id": "CVE-2021-44228", "description": "Apache Log4j2 JNDI...",
      "cvss": {"version": "3.1", "score": 10.0, "severity": "CRITICAL",
       "vector_string": "CVSS:3.1/AV:N/..."},
-     "epss_score": 0.975, "kev_status": true, "cwes": ["CWE-20"],
+     "epss_score": 0.975, "kev_status": true,
+     "kev_source": {"status": "ok", "category": "ok", "retryable": false},
+     "cwes": ["CWE-20"],
      "references": [], "vendor": "Apache", "product": "Log4j2",
      "affected_products": [], "publication_date": "2021-12-10", "state": "PUBLISHED",
      "triage": {"priority": "critical",
@@ -312,7 +341,9 @@ Cold start can take 10–30s.
        "next_actions": ["Treat as actively exploited; patch or mitigate immediately"]}},
    "exploits": [], "labs": [], "bb_reports": [],
    "triage": {"priority": "critical", "reasons": ["…"], "next_actions": ["…"]},
-   "sources": [{"source": "github", "status": "ok", "count": 0, "retryable": false}]}],
+   "sources": [
+     {"source": "cisa_kev", "status": "ok", "count": 1, "retryable": false},
+     {"source": "github", "status": "empty", "count": 0, "retryable": false}]}],
  "errors": []}
 ```
 > **Note**: more than 100 CVEs returns `{"error": ..., "category": "invalid_input"}`.
@@ -350,8 +381,10 @@ Cold start can take 10–30s.
 - `limit` (int, default `50`): Maximum results
 **Returns**: JSON with `success`, `total`, `query`, **`filter_stats`**, and `cves`
 (list of **RecentExploitResult**). `filter_stats` has `fetched`, `after_severity`,
-`after_epss`, `after_poc`, `returned`, and optional `poc_check`
-(`ok`/`empty`/`error`/`rate_limited` counts when `only_with_poc`).
+`after_epss`, `after_poc`, `returned`, `complete`, request-local `sources`, and
+optional `poc_check`
+(`ok`/`empty`/`error`/`rate_limited`/`offline` counts plus `unknown` when PoC
+checks are inconclusive).
 **Example**:
 ```json
 {"success": true, "total": 1,
@@ -359,8 +392,11 @@ Cold start can take 10–30s.
   "only_with_poc": true, "kev_only": false, "min_epss": null,
   "severity": ["CRITICAL"], "sort": "cve_date", "limit": 50},
  "filter_stats": {"fetched": 80, "after_severity": 40, "after_epss": 40,
-  "after_poc": 2, "returned": 1,
-  "poc_check": {"ok": 2, "empty": 38, "error": 0, "rate_limited": 0}},
+  "after_poc": 2, "returned": 1, "complete": true,
+  "sources": [{"source": "nvd", "status": "ok", "count": 80,
+   "retryable": false}],
+  "poc_check": {"ok": 2, "empty": 38, "error": 0, "rate_limited": 0,
+   "offline": 0, "unknown": 0}},
  "cves": [{
    "cve_info": {"id": "CVE-2024-1234", "description": "RCE in...",
      "cvss": {"version": "3.1", "score": 8.8, "severity": "HIGH",
@@ -374,8 +410,12 @@ Cold start can take 10–30s.
    "has_poc": true, "poc_sources": ["github"],
    "discovered_at": "2024-01-16T09:30:00"}]}
 ```
-> **Note**: empty `only_with_poc` + high `poc_check.rate_limited`/`error` means *unknown*,
-> not *no PoCs*. `min_epss` input stays 0–100. On failure: `{"success": false, "error": ...}`.
+> **Note**: `has_poc: null` or a non-zero `poc_check.unknown` means *unknown*, not
+> *no PoCs*. With `only_with_poc`, inconclusive rows are retained to preserve recall.
+> `complete: false` means at least one upstream was partial/unavailable; inspect
+> `filter_stats.sources` before drawing a negative conclusion.
+> `min_epss` input stays 0–100. On failure the normal error envelope is
+> returned (`error`, `error_type`, `category`, `retryable`, `context`).
 ### discover_package_cves
 **Purpose**: Find vulnerabilities in a software **package** (a dependency) and the exact releases that fix them.
 **When to use**: Any question about a library, lockfile or SBOM entry — `requirements.txt`, `package.json`, `pom.xml`, `go.mod`, `Gemfile`, `Cargo.toml` — or "what should I upgrade to". This is the ONLY tool that returns fixed versions. It CANNOT answer questions about deployed products (nginx, Confluence, FortiOS): use `discover_product_cves` for those. **Product vs package:** product = deployed appliance/app; package = dependency coordinate.
@@ -384,7 +424,7 @@ Cold start can take 10–30s.
 - `name` (str, required): Package name. Maven needs the full `groupId:artifactId` — a bare artifact matches nothing and looks falsely clean.
 - `version` (str, default `""`): Installed version. Strongly recommended.
 - `limit` (int, default `50`, max 500): Maximum advisories.
-**Returns**: JSON with `ecosystem`, `package`, `version`, `total_found` (found, before `limit`), `returned`, `truncated`, `fixable_count`, `unfixed_count`, `search_sources` (only feeds that produced data), and `vulnerabilities` — ranked **CISA KEV > EPSS > CVSS**, each with `id`, **`canonical_cve`** (first CVE or null), `cve_ids`, `aliases`, `summary`, `severity`, `cvss_score` (0-10), `cvss_vector`, `epss_score` (**0.0-1.0**), `kev_status`, `fixed_versions`, `introduced_versions`, `has_fix`, `withdrawn`, `published`, `url`. Same CVE under GHSA + CVE ids is one row after merge — use `canonical_cve` / `aliases`, do not double-count.
+**Returns**: JSON with `ecosystem`, `package`, `version`, `total_found` (found, before `limit`), `returned`, `truncated`, `fixable_count`, `unfixed_count`, `search_sources` (only feeds that produced data), and `vulnerabilities` — ranked **CISA KEV > EPSS > CVSS**, each with `id`, **`canonical_cve`** (first CVE or null), `cve_ids`, `aliases`, `summary`, `severity`, `cvss_score` (0-10), `cvss_vector`, `epss_score` (**0.0-1.0**), `kev_status` (`bool|null`), `fixed_versions`, `introduced_versions`, `has_fix`, `withdrawn`, `published`, `url`. A nullable `kev_status`, or absence of `cisa_kev` from `search_sources`, means KEV was unavailable/not queried rather than a negative. Same CVE under GHSA + CVE ids is one row after merge — use `canonical_cve` / `aliases`, do not double-count.
 
 Four traps worth knowing:
 1. `fixed_versions` usually lists SEVERAL releases — maintainers backport to every
@@ -506,15 +546,15 @@ Extra top-level keys: `trigger_conditions`, `supported_platforms`,
 | 5 | `cve_to_cpe` | Core | `cve_id` | -- |
 | 6 | `cpe_to_cve` | Core | `cpe` | -- |
 | 7 | `find_github_pocs` | Exploit | `cve_id` | `limit` (default 10) |
-| 8 | `verify_github_pocs` | Exploit | `cve_id` | `limit` (default 5); needs opt-in env |
+| 8 | `verify_github_pocs` | Exploit | `cve_id` | `limit` (default 5); **requires `POCMAP_ALLOW_FETCH_POC_SOURCE=1`** |
 | 9 | `find_metasploit_module` | Exploit | `cve_id` | `limit` (default 1) |
 | 10 | `find_exploitdb_entry` | Exploit | `cve_id` | `limit` (default 1) |
 | 11 | `find_nuclei_template` | Exploit | `cve_id` | `limit` (default 1) |
 | 12 | `find_bug_bounty_reports` | Research | `cve_id` | -- |
 | 13 | `find_practice_labs` | Labs | `cve_id` | -- |
 | 14 | `find_vulhub_docker` | Labs | `cve_id` | -- |
-| 15 | `generate_json_report` | Report | `cve_ids` (CSV) | -- |
-| 16 | `generate_html_report` | Report | `cve_ids` (CSV) | -- |
+| 15 | `generate_json_report` | Report | `cve_ids` (CSV) | `include_github`, `max_github`, `min_trust_score`, `include_index_repos` |
+| 16 | `generate_html_report` | Report | `cve_ids` (CSV) | same shaping knobs as JSON |
 | 17 | `find_recent_exploits` | Discovery | -- | `since`, `only_with_poc`, `kev_only`, `min_epss` |
 | 18 | `discover_product_cves` | Discovery | `product` | `version`, `vendor`, `limit` |
 | 19 | `discover_package_cves` | Discovery | `ecosystem`, `name` | `version`, `limit` |

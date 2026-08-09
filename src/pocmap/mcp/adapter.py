@@ -18,8 +18,12 @@ from pocmap.services.package_service import PackageService
 from pocmap.services.product_service import ProductDiscoveryService
 from pocmap.services.recent_service import RecentService
 from pocmap.utils.http import (
+    FetchStatus,
     HTTPError,
     NotFoundError,
+    OfflineError,
+    RateLimitError,
+    SourceStatus,
     categorize_exception,
     is_programming_error,
 )
@@ -90,8 +94,7 @@ class ServiceAdapter:
     def get_epss(self, cve_id: str) -> float | None:
         """Get EPSS score. Returns 0-1 range."""
         try:
-            info = self._cve.get_cve_info(cve_id)
-            epss = info.epss
+            epss = self._cve.get_epss(cve_id)
             # CVEInfo.epss is on a 0-100 scale; normalize to a 0-1 probability.
             # Rounded to 5 dp — EPSS publishes 5, and a bare divide leaks float
             # noise (99.99 / 100 -> 0.9998999999999999) into the payload.
@@ -103,17 +106,16 @@ class ServiceAdapter:
                 raise
             return None
 
-    def check_kev(self, cve_id: str) -> bool:
-        """Check KEV status. Returns bool."""
-        try:
-            info = self._cve.get_cve_info(cve_id)
-            return bool(info.kev_status)
-        except Exception as e:
-            if is_programming_error(e):
-                raise
-            if isinstance(e, HTTPError):  # RateLimitError/OfflineError/network are real errors, not 'empty'
-                raise
-            return False
+    def check_kev(self, cve_id: str) -> dict[str, Any]:
+        """Check KEV status together with the source state for that answer."""
+        kev_status, source = self._cve.check_kev(cve_id)
+        return {
+            "kev_status": kev_status if isinstance(kev_status, bool) else None,
+            "source": self._normalize_source_health(
+                source,
+                known=isinstance(kev_status, bool),
+            ),
+        }
 
     # -- Exploit Service --
 
@@ -144,6 +146,14 @@ class ServiceAdapter:
             "sources": [s.to_dict() for s in result.sources],
         }
 
+    def find_exploits_with_sources(self, cve_id: str) -> dict[str, Any]:
+        """Find all exploits while preserving every source's outcome."""
+        result = self._exploit.find_exploits_with_status(cve_id)
+        return {
+            "exploits": [self._normalize_exploit(e) for e in result.exploits],
+            "sources": [s.to_dict() for s in result.sources],
+        }
+
     def verify_github_pocs(self, cve_id: str, limit: int = 5) -> list[dict[str, Any]]:
         """Fetch and score the top PoCs' source (opt-in; see the tool docs).
 
@@ -171,10 +181,10 @@ class ServiceAdapter:
             ],
         }
 
-    def _find_db_exploit(
+    def _find_db_exploits(
         self, cve_id: str, source: ExploitSource, limit: int
-    ) -> dict[str, Any] | None:
-        """First exploit from *source*, or *None*.
+    ) -> list[dict[str, Any]]:
+        """Return one database source without converting failure to empty.
 
         ``limit`` bounds how many entries **of that source** are considered.
         It used to slice the combined db-exploit list before filtering, and
@@ -183,11 +193,29 @@ class ServiceAdapter:
         ``find_nuclei_template`` return ``None`` for every CVE that happened to
         have a Metasploit module.
         """
-        exploits = self._exploit.find_db_exploits(cve_id)
-        matching = [e for e in exploits if e.source == source]
-        for e in matching[: max(limit, 1)]:
-            return self._normalize_exploit(e)
-        return None
+        result = self._exploit.find_db_exploits_with_status(cve_id)
+        source_name = source.value
+        status = next((item for item in result.sources if item.name == source_name), None)
+        if status is not None and status.status is FetchStatus.RATE_LIMITED:
+            raise RateLimitError(
+                f"{source_name} is rate limited",
+                url=None,
+            )
+        if status is not None and status.status is FetchStatus.ERROR:
+            detail = status.detail or f"{source_name} is unavailable"
+            if status.category == "offline":
+                raise OfflineError(detail)
+            raise HTTPError(detail)
+
+        matching = [e for e in result.exploits if e.source == source]
+        return [self._normalize_exploit(e) for e in matching[: max(limit, 1)]]
+
+    def _find_db_exploit(
+        self, cve_id: str, source: ExploitSource, limit: int
+    ) -> dict[str, Any] | None:
+        """First exploit from *source*, or *None*."""
+        matches = self._find_db_exploits(cve_id, source, limit)
+        return matches[0] if matches else None
 
     def find_metasploit_module(self, cve_id: str, limit: int = 1) -> dict[str, Any] | None:
         """Find the best-ranked Metasploit module (first of :meth:`find_metasploit_modules`)."""
@@ -196,74 +224,74 @@ class ServiceAdapter:
 
     def find_metasploit_modules(self, cve_id: str, limit: int = 1) -> list[dict[str, Any]]:
         """Find Metasploit modules (all matches up to *limit*, best rank first)."""
-        try:
-            exploits = self._exploit.find_db_exploits(cve_id)
-            matching = [e for e in exploits if e.source == ExploitSource.METASPLOIT]
-            return [self._normalize_exploit(e) for e in matching[: max(limit, 1)]]
-        except Exception as e:
-            if is_programming_error(e):
-                raise
-            logger.warning(f"Metasploit search failed: {e}")
-            return []
+        return self._find_db_exploits(cve_id, ExploitSource.METASPLOIT, limit)
 
     def find_exploitdb_entry(self, cve_id: str, limit: int = 1) -> dict[str, Any] | None:
         """Find ExploitDB entry."""
-        try:
-            return self._find_db_exploit(cve_id, ExploitSource.EXPLOITDB, limit)
-        except Exception as e:
-            if is_programming_error(e):
-                raise
-            logger.warning(f"ExploitDB search failed: {e}")
-            return None
+        return self._find_db_exploit(cve_id, ExploitSource.EXPLOITDB, limit)
 
     def find_nuclei_template(self, cve_id: str, limit: int = 1) -> dict[str, Any] | None:
         """Find Nuclei template."""
-        try:
-            return self._find_db_exploit(cve_id, ExploitSource.NUCLEI, limit)
-        except Exception as e:
-            if is_programming_error(e):
-                raise
-            logger.warning(f"Nuclei search failed: {e}")
-            return None
+        return self._find_db_exploit(cve_id, ExploitSource.NUCLEI, limit)
 
     # -- Bug Bounty Service --
 
     def find_bug_bounty_reports(self, cve_id: str) -> list[dict[str, Any]]:
         """Find bug bounty reports."""
-        try:
-            reports = self._bb.find_reports(cve_id)
-            return [self._normalize_bb_report(r) for r in reports]
-        except Exception as e:
-            if is_programming_error(e):
-                raise
-            logger.warning(f"Bug bounty search failed: {e}")
-            return []
+        reports = self._bb.find_reports(cve_id)
+        return [self._normalize_bb_report(r) for r in reports]
+
+    def find_bug_bounty_reports_with_sources(self, cve_id: str) -> dict[str, Any]:
+        """Find bug bounty reports while retaining each upstream's health."""
+        result = self._bb.find_reports_with_status(cve_id)
+        return {
+            "reports": [self._normalize_bb_report(r) for r in result.reports],
+            "sources": [s.to_dict() for s in result.sources],
+        }
 
     # -- Lab Service --
 
     def find_labs(self, cve_id: str) -> list[dict[str, Any]]:
         """Find practice labs."""
-        try:
-            labs = self._lab.find_labs(cve_id)
-            return [self._normalize_lab(lab) for lab in labs]
-        except Exception as e:
-            if is_programming_error(e):
-                raise
-            logger.warning(f"Lab search failed: {e}")
-            return []
+        labs = self._lab.find_labs(cve_id)
+        return [self._normalize_lab(lab) for lab in labs]
+
+    def find_labs_with_sources(self, cve_id: str) -> dict[str, Any]:
+        """Find practice labs while retaining each upstream's health."""
+        result = self._lab.find_labs_with_status(cve_id)
+        return {
+            "labs": [self._normalize_lab(lab) for lab in result.labs],
+            "sources": [s.to_dict() for s in result.sources],
+        }
+
+    def find_docker_env_with_source(self, cve_id: str) -> dict[str, Any]:
+        """Find a Vulhub environment with an authoritative source outcome."""
+        result = self._lab.find_labs_with_status(cve_id)
+        status = next((s for s in result.sources if s.name == "vulhub"), None)
+        if status is not None and status.status is FetchStatus.RATE_LIMITED:
+            raise RateLimitError("vulhub is rate limited", url=None)
+        if status is not None and status.status is FetchStatus.ERROR:
+            detail = status.detail or "vulhub is unavailable"
+            if status.category == "offline":
+                raise OfflineError(detail)
+            raise HTTPError(detail)
+
+        url = next(
+            (
+                lab.url
+                for lab in result.labs
+                if lab.platform == LabPlatform.VULHUB
+            ),
+            None,
+        )
+        return {
+            "url": cast("str | None", url),
+            "sources": [status.to_dict()] if status is not None else [],
+        }
 
     def find_docker_env(self, cve_id: str) -> str | None:
         """Find Vulhub Docker environment URL."""
-        try:
-            labs = self._lab.find_labs(cve_id)
-            for lab in labs:
-                if lab.platform == LabPlatform.VULHUB:
-                    return cast("str | None", lab.url)
-            return None
-        except Exception as e:
-            if is_programming_error(e):
-                raise
-            return None
+        return cast("str | None", self.find_docker_env_with_source(cve_id)["url"])
 
     # -- CPE Service --
 
@@ -326,41 +354,36 @@ class ServiceAdapter:
         parsed_from = date.fromisoformat(from_date) if from_date else None
         parsed_to = date.fromisoformat(to_date) if to_date else None
         severity_list = [s.strip() for s in severity.split(",") if s.strip()] if severity else None
-        try:
-            results = self._recent.find_recent_cves(
-                since=since if not parsed_from else None,
-                from_date=parsed_from,
-                to_date=parsed_to,
-                severity=severity_list,
-                kev_only=kev_only,
-                min_epss=min_epss if min_epss > 0 else None,
-                only_with_poc=only_with_poc,
-                sort=sort,
-                limit=limit,
-            )
-            filter_stats = getattr(self._recent, "last_filter_stats", None) or {}
-            return {
-                "success": True,
-                "total": len(results),
-                "query": {
-                    "since": since,
-                    "from_date": from_date or None,
-                    "to_date": to_date or None,
-                    "only_with_poc": only_with_poc,
-                    "kev_only": kev_only,
-                    "min_epss": min_epss if min_epss > 0 else None,
-                    "severity": severity_list,
-                    "sort": sort,
-                    "limit": limit,
-                },
-                "filter_stats": filter_stats,
-                "cves": [self._normalize_recent_result(r) for r in results],
-            }
-        except Exception as e:
-            if is_programming_error(e):
-                raise
-            logger.warning(f"Recent exploit discovery failed: {e}")
-            return {"success": False, "error": f"Recent exploit discovery failed ({type(e).__name__})"}
+        recent = self._recent.find_recent_cves_with_stats(
+            since=since if not parsed_from else None,
+            from_date=parsed_from,
+            to_date=parsed_to,
+            severity=severity_list,
+            kev_only=kev_only,
+            min_epss=min_epss if min_epss > 0 else None,
+            only_with_poc=only_with_poc,
+            sort=sort,
+            limit=limit,
+        )
+        results = recent.results
+        filter_stats = recent.filter_stats
+        return {
+            "success": True,
+            "total": len(results),
+            "query": {
+                "since": since,
+                "from_date": from_date or None,
+                "to_date": to_date or None,
+                "only_with_poc": only_with_poc,
+                "kev_only": kev_only,
+                "min_epss": min_epss if min_epss > 0 else None,
+                "severity": severity_list,
+                "sort": sort,
+                "limit": limit,
+            },
+            "filter_stats": filter_stats,
+            "cves": [self._normalize_recent_result(r) for r in results],
+        }
 
     # -- Report Generation --
 
@@ -388,10 +411,14 @@ class ServiceAdapter:
 
         # Same aggregation path as ReportService.generate_report (find_exploits),
         # but with per-source status so agents can tell empty from rate-limited.
+        sources = [
+            self._normalize_epss_source(cve_info),
+            self._normalize_kev_source(cve_info),
+        ]
         try:
             exploit_result = self._exploit.find_exploits_with_status(cve_id)
             raw_exploits = [self._normalize_exploit(e) for e in exploit_result.exploits]
-            sources = [s.to_dict() for s in exploit_result.sources]
+            sources.extend(s.to_dict() for s in exploit_result.sources)
         except Exception as e:
             if is_programming_error(e):
                 raise
@@ -399,14 +426,30 @@ class ServiceAdapter:
                 raise
             logger.warning("Exploit collection failed for %s: %s", cve_id, e)
             raw_exploits = []
-            sources = [{
+            sources.append({
                 "source": "all",
                 "status": "error",
                 "count": 0,
                 "retryable": False,
                 "category": "unknown",
                 "detail": f"Exploit collection failed ({type(e).__name__})",
-            }]
+            })
+
+        # Triage describes source truth, not just the shaped report payload.
+        # A retained hit remains a known PoC even when caller filters omit it;
+        # a degraded empty aggregation is unknown rather than authoritative No.
+        exploit_sources_degraded = any(
+            source.get("source") not in {"epss", "cisa_kev"}
+            and source.get("status") in {"error", "rate_limited"}
+            for source in sources
+        )
+        has_public_poc: bool | None
+        if raw_exploits:
+            has_public_poc = True
+        elif exploit_sources_degraded:
+            has_public_poc = None
+        else:
+            has_public_poc = False
 
         exploits, exploit_trim = self._shape_report_exploits(
             raw_exploits,
@@ -416,15 +459,19 @@ class ServiceAdapter:
             include_index_repos=include_index_repos,
         )
 
-        labs = self.find_labs(cve_id)
-        bb_reports = self.find_bug_bounty_reports(cve_id)
+        lab_result = self.find_labs_with_sources(cve_id)
+        bb_result = self.find_bug_bounty_reports_with_sources(cve_id)
+        labs = lab_result["labs"]
+        bb_reports = bb_result["reports"]
+        sources.extend(lab_result["sources"])
+        sources.extend(bb_result["sources"])
         # Deepen the CVE-only triage with exploit/lab/bb counts for reports.
         triage = build_cve_triage(
             severity=((cve_info.get("cvss") or {}).get("severity") if isinstance(cve_info, dict) else None),
             epss_score=cve_info.get("epss_score") if isinstance(cve_info, dict) else None,
-            kev_status=bool(cve_info.get("kev_status")) if isinstance(cve_info, dict) else False,
-            has_poc=bool(exploits),
-            exploit_count=len(exploits),
+            kev_status=cve_info.get("kev_status") if isinstance(cve_info, dict) else None,
+            has_poc=has_public_poc,
+            exploit_count=len(raw_exploits),
             lab_count=len(labs),
             bb_count=len(bb_reports),
         )
@@ -709,7 +756,9 @@ class ServiceAdapter:
             "cvss_score": vuln.cvss_score,
             "cvss_vector": vuln.cvss_vector,
             "epss_score": round(epss / 100.0, _EPSS_DP) if epss is not None else None,
-            "kev_status": bool(vuln.kev_status),
+            "kev_status": (
+                vuln.kev_status if isinstance(vuln.kev_status, bool) else None
+            ),
             "fixed_versions": list(vuln.fixed_versions),
             "introduced_versions": list(vuln.introduced_versions),
             "has_fix": bool(vuln.fixed_versions),
@@ -746,6 +795,74 @@ class ServiceAdapter:
         return str(value)
 
     @staticmethod
+    def _normalize_source_health(value: Any, *, known: bool) -> dict[str, Any]:
+        """Normalize optional enrichment health without inventing a verdict."""
+        if isinstance(value, dict):
+            return dict(value)
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
+            return cast("dict[str, Any]", model_dump(mode="json"))
+        if known:
+            return {"status": "ok", "category": "ok", "retryable": False}
+        return {"status": "unknown", "category": "unknown", "retryable": False}
+
+    @staticmethod
+    def _normalize_epss_source(cve_info: dict[str, Any]) -> dict[str, Any]:
+        """Expose FIRST EPSS health in a report entry's sources list."""
+        score = cve_info.get("epss_score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            return SourceStatus(name="epss", status=FetchStatus.OK, count=1).to_dict()
+
+        health = cve_info.get("epss_source")
+        category = (
+            str(health.get("category") or "unknown")
+            if isinstance(health, dict)
+            else "unknown"
+        )
+        retryable = bool(health.get("retryable")) if isinstance(health, dict) else False
+        if isinstance(health, dict) and health.get("status") == "ok":
+            return SourceStatus(name="epss", status=FetchStatus.EMPTY).to_dict()
+        return SourceStatus(
+            name="epss",
+            status=(
+                FetchStatus.RATE_LIMITED
+                if category == "rate_limited"
+                else FetchStatus.ERROR
+            ),
+            category=category,
+            retryable=retryable,
+        ).to_dict()
+
+    @staticmethod
+    def _normalize_kev_source(cve_info: dict[str, Any]) -> dict[str, Any]:
+        """Expose KEV health in a report entry's shared ``sources`` list."""
+        kev_status = cve_info.get("kev_status")
+        if isinstance(kev_status, bool):
+            return SourceStatus(
+                name="cisa_kev",
+                status=FetchStatus.OK if kev_status else FetchStatus.EMPTY,
+                count=int(kev_status),
+            ).to_dict()
+
+        health = cve_info.get("kev_source")
+        category = (
+            str(health.get("category") or "unknown")
+            if isinstance(health, dict)
+            else "unknown"
+        )
+        retryable = bool(health.get("retryable")) if isinstance(health, dict) else False
+        return SourceStatus(
+            name="cisa_kev",
+            status=(
+                FetchStatus.RATE_LIMITED
+                if category == "rate_limited"
+                else FetchStatus.ERROR
+            ),
+            category=category,
+            retryable=retryable,
+        ).to_dict()
+
+    @staticmethod
     def _normalize_cve_info(info: Any) -> dict[str, Any]:
         """Normalize CVEInfo to a plain dict with consistent field names."""
         if isinstance(info, dict):
@@ -765,8 +882,17 @@ class ServiceAdapter:
         # CVEInfo.epss is on a 0-100 scale; normalize to a 0-1 probability.
         epss_raw = getattr(info, "epss", None)
         epss = round(epss_raw / 100.0, _EPSS_DP) if epss_raw is not None else None
+        epss_source = ServiceAdapter._normalize_source_health(
+            getattr(info, "epss_source", None),
+            known=epss is not None,
+        )
 
-        kev = bool(getattr(info, "kev_status", False))
+        kev_raw = getattr(info, "kev_status", None)
+        kev = kev_raw if isinstance(kev_raw, bool) else None
+        kev_source = ServiceAdapter._normalize_source_health(
+            getattr(info, "kev_source", None),
+            known=kev is not None,
+        )
 
         refs = getattr(info, "references", {})
         if isinstance(refs, dict):
@@ -795,7 +921,9 @@ class ServiceAdapter:
             "description": getattr(info, "description", None),
             "cvss": cvss_data,
             "epss_score": epss,
+            "epss_source": epss_source,
             "kev_status": kev,
+            "kev_source": kev_source,
             "cwes": list(getattr(info, "cwes", [])),
             "references": ref_list,
             "vendor": getattr(info, "vendor", None),
@@ -889,13 +1017,14 @@ class ServiceAdapter:
         if isinstance(r, dict):
             cve_raw = r.get("cve_info")
             poc_sources = r.get("poc_sources") or []
+            has_poc_raw = r.get("has_poc")
             return {
                 "cve_info": (
                     ServiceAdapter._normalize_cve_info(cve_raw)
                     if cve_raw is not None
                     else {}
                 ),
-                "has_poc": bool(r.get("has_poc", False)),
+                "has_poc": has_poc_raw if isinstance(has_poc_raw, bool) else None,
                 "poc_sources": [
                     ServiceAdapter._enum_val(s, str(s)) for s in poc_sources
                 ],
@@ -904,6 +1033,7 @@ class ServiceAdapter:
 
         cve_raw = getattr(r, "cve_info", None)
         poc_sources = getattr(r, "poc_sources", None) or []
+        has_poc_raw = getattr(r, "has_poc", None)
         discovered = getattr(r, "discovered_at", None)
         isoformat = getattr(discovered, "isoformat", None)
         if callable(isoformat):
@@ -915,7 +1045,7 @@ class ServiceAdapter:
                 if cve_raw is not None
                 else {}
             ),
-            "has_poc": bool(getattr(r, "has_poc", False)),
+            "has_poc": has_poc_raw if isinstance(has_poc_raw, bool) else None,
             "poc_sources": [
                 ServiceAdapter._enum_val(s, str(s)) for s in poc_sources
             ],

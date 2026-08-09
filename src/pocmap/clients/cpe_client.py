@@ -24,7 +24,7 @@ import re
 from typing import Any
 
 from pocmap.config import NVD_CPE_API_BASE, settings
-from pocmap.utils.http import HTTPClient, HTTPError, OfflineError, RateLimitError
+from pocmap.utils.http import HTTPClient, HTTPError
 
 logger = logging.getLogger(__name__)
 
@@ -32,9 +32,10 @@ logger = logging.getLogger(__name__)
 # more NVD request, and unauthenticated NVD allows only 5 requests / 30s.
 DEFAULT_MAX_PAIRS = 5
 
-# One dictionary page. NVD caps this endpoint at 10,000; a single page is enough
-# to see every vendor spelling of a product without paginating.
-_RESULTS_PER_PAGE = 2000
+# NVD caps CPE dictionary pages at 10,000. Most keywords fit in one request;
+# pagination below preserves completeness for broad terms that do not.
+_RESULTS_PER_PAGE = 10_000
+_NOT_FOUND = object()
 
 
 def _slug(value: str) -> str:
@@ -189,30 +190,105 @@ class CPEDictionaryClient:
         return pairs
 
     def _fetch(self, keyword: str) -> list[dict[str, Any]]:
-        """Fetch one page of dictionary entries for *keyword*."""
+        """Fetch and validate every dictionary entry for *keyword*."""
         headers = {**(settings.nvd_headers or {})}
         if self.api_key:
             # SECURITY: send API key in header instead of query string
             headers["apiKey"] = self.api_key
 
-        params: dict[str, str | int] = {
-            "keywordSearch": keyword,
-            "resultsPerPage": _RESULTS_PER_PAGE,
-        }
-        try:
-            data = self._client.get_json(NVD_CPE_API_BASE, headers=headers, params=params)
-        except (OfflineError, RateLimitError):
-            # An offline cache-miss or a throttled upstream must surface as an
-            # upstream failure, never as "this product has no CPEs".
-            raise
-        except HTTPError as exc:
-            logger.warning("CPE dictionary lookup failed for %r: %s", keyword, exc)
-            return []
+        validated: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        expected_total: int | None = None
+        start_index = 0
 
-        if not isinstance(data, dict):
-            return []
-        products = data.get("products")
-        return products if isinstance(products, list) else []
+        while True:
+            params: dict[str, str | int] = {
+                "keywordSearch": keyword,
+                "resultsPerPage": _RESULTS_PER_PAGE,
+                "startIndex": start_index,
+            }
+            data = self._client.get_json(
+                NVD_CPE_API_BASE,
+                headers=headers,
+                params=params,
+                default=_NOT_FOUND,
+                raise_on_invalid_json=True,
+            )
+            if data is _NOT_FOUND:
+                raise HTTPError(
+                    "NVD CPE dictionary returned HTTP 404",
+                    status_code=404,
+                    url=NVD_CPE_API_BASE,
+                )
+            if not isinstance(data, dict):
+                raise HTTPError(
+                    "Invalid CPE dictionary response schema: expected object"
+                )
+
+            total = data.get("totalResults")
+            products = data.get("products")
+            if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+                raise HTTPError(
+                    "Invalid CPE dictionary response schema: invalid totalResults"
+                )
+            if not isinstance(products, list):
+                raise HTTPError(
+                    "Invalid CPE dictionary response schema: products is not a list"
+                )
+            if expected_total is None:
+                expected_total = total
+            elif total != expected_total:
+                raise HTTPError(
+                    "Invalid CPE dictionary response schema: totalResults changed "
+                    "during pagination"
+                )
+            if total == 0:
+                if products:
+                    raise HTTPError(
+                        "Invalid CPE dictionary response schema: zero results contained rows"
+                    )
+                return []
+            if not products:
+                raise HTTPError(
+                    "Invalid CPE dictionary response schema: incomplete result pages"
+                )
+
+            for entry in products:
+                if not isinstance(entry, dict):
+                    raise HTTPError(
+                        "Invalid CPE dictionary response schema: malformed product"
+                    )
+                cpe = entry.get("cpe")
+                cpe_name = cpe.get("cpeName") if isinstance(cpe, dict) else None
+                if not isinstance(cpe_name, str):
+                    raise HTTPError(
+                        "Invalid CPE dictionary response schema: missing cpeName"
+                    )
+                parts = cpe_name.split(":")
+                if (
+                    len(parts) < 5
+                    or parts[:2] != ["cpe", "2.3"]
+                    or parts[2] not in {"a", "h", "o"}
+                    or not parts[3]
+                    or not parts[4]
+                ):
+                    raise HTTPError(
+                        "Invalid CPE dictionary response schema: invalid cpeName"
+                    )
+                if cpe_name in seen_names:
+                    raise HTTPError(
+                        "Invalid CPE dictionary response schema: duplicate cpeName"
+                    )
+                seen_names.add(cpe_name)
+                validated.append(entry)
+
+            if len(validated) > total:
+                raise HTTPError(
+                    "Invalid CPE dictionary response schema: inconsistent result count"
+                )
+            if len(validated) == total:
+                return validated
+            start_index = len(validated)
 
     def close(self) -> None:
         """Release the underlying HTTP client."""
