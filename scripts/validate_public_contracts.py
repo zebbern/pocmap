@@ -297,8 +297,13 @@ def _validate_cli_command(path: Path, command: str) -> str | None:
             usage_error = True
             break
         exception = exception.__cause__ or exception.__context__
-    if result.exit_code not in accepted or usage_error:
-        raw_lines = (result.stderr or result.stdout).strip().splitlines()
+    raw_output = result.stderr or result.stdout
+    usage_output = (
+        result.exit_code == 2
+        and raw_output.lstrip().startswith("Usage:")
+    )
+    if result.exit_code not in accepted or usage_error or usage_output:
+        raw_lines = raw_output.strip().splitlines()
         ascii_lines = [
             line.encode("ascii", errors="ignore").decode().strip(" |")
             for line in raw_lines

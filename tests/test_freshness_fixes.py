@@ -471,7 +471,7 @@ def registered_tools() -> list[dict[str, Any]]:
     return list(json.loads(proc.stdout))
 
 
-def test_every_tool_advertises_a_real_object_schema(
+def test_mcp_tool_every_tool_advertises_a_real_object_schema(
     registered_tools: list[dict[str, Any]],
 ) -> None:
     """Tools return objects, so the schema must describe an object.
@@ -487,7 +487,7 @@ def test_every_tool_advertises_a_real_object_schema(
         assert schema.get("type") == "object", (tool["name"], schema)
 
 
-def test_no_tool_still_advertises_the_vacuous_result_wrapper(
+def test_mcp_tool_no_tool_still_advertises_the_vacuous_result_wrapper(
     registered_tools: list[dict[str, Any]],
 ) -> None:
     """The specific regression: a `{"result": {"type": "string"}}` schema."""
@@ -499,7 +499,7 @@ def test_no_tool_still_advertises_the_vacuous_result_wrapper(
     assert offenders == [], offenders
 
 
-def test_every_tool_declares_behavioural_annotations(
+def test_mcp_tool_every_tool_declares_behavioural_annotations(
     registered_tools: list[dict[str, Any]],
 ) -> None:
     """Without hints a host must assume every tool may be destructive."""
@@ -507,7 +507,7 @@ def test_every_tool_declares_behavioural_annotations(
     assert missing == []
 
 
-def test_only_the_disk_writing_tool_is_not_read_only(
+def test_mcp_tool_only_the_disk_writing_tool_is_not_read_only(
     registered_tools: list[dict[str, Any]],
 ) -> None:
     not_read_only = {
@@ -517,7 +517,7 @@ def test_only_the_disk_writing_tool_is_not_read_only(
     assert not_read_only == {"verify_github_pocs"}
 
 
-def test_playbook_tools_are_marked_closed_world(
+def test_mcp_tool_playbook_tools_are_marked_closed_world(
     registered_tools: list[dict[str, Any]],
 ) -> None:
     """The playbooks read packaged JSON — they touch no network at all."""
