@@ -34,14 +34,28 @@ This downloads and unpacks **untrusted third-party exploit code**, so it is:
 
 from __future__ import annotations
 
+import errno
 import io
+import json
 import logging
+import os
 import re
 import shutil
+import sys
 import tarfile
+import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from pocmap.config import settings
 from pocmap.utils.http import HTTPClient, HTTPError, OfflineError
@@ -77,9 +91,18 @@ _MIN_ENTRY_COST = 4096
 _MARKER = ".pocmap-fetch"
 
 # Extraction happens here, then renames onto the destination.
+_STAGING_PREFIX = ".pocmap-staging-"
 _STAGING_SUFFIX = ".partial"
+_STAGING_MARKER = ".pocmap-staging"
+_WINDOWS_LOCK_RETRY_SECONDS = 0.1
 
 _BYTES_PER_MB = 1024 * 1024
+
+# One lock serializes all opt-in source work. The RLock keeps nested fetch calls
+# re-entrant in the verification service; the OS lock extends that invariant
+# across processes without unbounded per-repository lock state or lock files.
+_PROCESS_CACHE_LOCK = threading.RLock()
+_HELD_CACHE_LOCK = threading.local()
 
 
 class PoCSourceDisabledError(RuntimeError):
@@ -204,54 +227,74 @@ class CodeloadClient:
             )
 
         dest = self._dest_for(owner, repo)
-        # Reuse only a *completed* extraction: the marker is written last, so a
-        # directory without it is a partial or foreign tree, not a cached copy.
-        if (dest / _MARKER).exists() and not force:
-            return FetchedSource(
-                owner=owner,
-                repo=repo,
-                path=dest,
-                branch=None,
-                bytes_extracted=_dir_size(dest),
-                cached=True,
-            )
-        if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
+        with self.source_lock():
+            self._cleanup_staging()
+            self._normalize_total_budget()
+            # Reuse only a completed extraction for this exact repository.
+            # An absent, malformed, or mismatched marker is never a cache hit.
+            if _marker_matches_repository(dest, owner, repo) and not force:
+                _remove_staging_marker(dest)
+                return FetchedSource(
+                    owner=owner,
+                    repo=repo,
+                    path=dest,
+                    branch=None,
+                    bytes_extracted=_marked_allocation(dest),
+                    cached=True,
+                )
 
-        self._enforce_total_budget()
+            # A deterministic destination without a marker is an interrupted
+            # publication or stale partial tree. Remove it while locked before
+            # downloading a replacement.
+            if dest.exists():
+                shutil.rmtree(dest)
+                if dest.exists():
+                    raise HTTPError(f"Could not remove stale PoC source {dest}")
 
-        max_bytes = settings.poc_source_max_mb * _BYTES_PER_MB
-        last_error: Exception | None = None
-        for ref in _REFS:
-            url = f"{CODELOAD_BASE}/{owner}/{repo}/tar.gz/{ref}"
-            try:
-                blob = self._download(url, max_bytes)
-            except ArchiveTooLargeError:
-                # The ref resolved; the content is simply too big. Trying the
-                # remaining refs would re-download the same archive and then
-                # report "could not fetch", blaming the wrong thing.
-                raise
-            except HTTPError as exc:
-                last_error = exc
-                continue
-            branch = ref.rsplit("/", 1)[-1] if ref.startswith("refs/") else ref
-            written = self._extract(blob, dest, max_bytes)
-            logger.info(
-                "Fetched PoC source %s/%s@%s -> %s (%d bytes)",
-                owner, repo, branch, dest, written,
-            )
-            return FetchedSource(
-                owner=owner,
-                repo=repo,
-                path=dest,
-                branch=branch,
-                bytes_extracted=written,
-                cached=False,
-            )
+            max_bytes = settings.poc_source_max_mb * _BYTES_PER_MB
+            last_error: Exception | None = None
+            for ref in _REFS:
+                url = f"{CODELOAD_BASE}/{owner}/{repo}/tar.gz/{ref}"
+                try:
+                    blob = self._download(url, max_bytes)
+                except ArchiveTooLargeError:
+                    # The ref resolved; the content is simply too big. Trying
+                    # another ref would re-download the same archive.
+                    raise
+                except HTTPError as exc:
+                    last_error = exc
+                    continue
+                branch = ref.rsplit("/", 1)[-1] if ref.startswith("refs/") else ref
+                staging, content_allocation = self._extract(blob, dest, max_bytes)
+                try:
+                    allocation = self._publish(
+                        staging,
+                        dest,
+                        content_allocation,
+                        max_bytes=max_bytes,
+                        owner=owner,
+                        repo=repo,
+                        branch=branch,
+                    )
+                except BaseException:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    raise
+                logger.info(
+                    "Fetched PoC source %s/%s@%s -> %s (%d bytes)",
+                    owner, repo, branch, dest, allocation,
+                )
+                return FetchedSource(
+                    owner=owner,
+                    repo=repo,
+                    path=dest,
+                    branch=branch,
+                    bytes_extracted=allocation,
+                    cached=False,
+                )
 
-        raise HTTPError(
-            f"Could not fetch {owner}/{repo} from any of {_REFS}: {last_error}"
-        )
+            raise HTTPError(
+                f"Could not fetch {owner}/{repo} from any of {_REFS}: {last_error}"
+            )
 
     def fetch_url(self, repo_url: str, *, force: bool = False) -> FetchedSource:
         """Convenience wrapper around :meth:`fetch` taking a repository URL."""
@@ -260,52 +303,136 @@ class CodeloadClient:
             raise ValueError(f"Not a GitHub repository URL: {repo_url!r}")
         return self.fetch(*parsed, force=force)
 
+    @contextmanager
+    def source_lock(self) -> Iterator[None]:
+        """Hold the global source-cache lock across fetch and source analysis."""
+        self._dest_root.mkdir(parents=True, exist_ok=True)
+        lock_path = self._lock_path()
+        with _PROCESS_CACHE_LOCK:
+            root = self._dest_root.resolve()
+            held_root = getattr(_HELD_CACHE_LOCK, "root", None)
+            if held_root == root:
+                yield
+                return
+            previous_root = held_root
+            with _os_lock(lock_path):
+                _HELD_CACHE_LOCK.root = root
+                try:
+                    yield
+                finally:
+                    _HELD_CACHE_LOCK.root = previous_root
+
+    @contextmanager
+    def repository_lock(self, owner: str, repo: str) -> Iterator[None]:
+        """Compatibility alias for the global source-cache lock."""
+        if not _NAME_RE.match(owner) or not _NAME_RE.match(repo):
+            raise ValueError(f"Invalid GitHub owner/repo: {owner!r}/{repo!r}")
+        with self.source_lock():
+            yield
+
+    def _lock_path(self) -> Path:
+        return self._dest_root / ".pocmap.lock"
+
+    def _cleanup_staging(self) -> None:
+        """Remove only stale staging trees created by this fetcher."""
+        if not self._dest_root.exists():
+            return
+        for path in self._dest_root.iterdir():
+            if (
+                path.is_dir()
+                and path.name.startswith(_STAGING_PREFIX)
+                and path.name.endswith(_STAGING_SUFFIX)
+            ):
+                try:
+                    shutil.rmtree(path)
+                except OSError as exc:
+                    raise HTTPError(
+                        f"Could not remove stale PoC source staging tree {path}"
+                    ) from exc
+                if path.exists():
+                    raise HTTPError(
+                        f"Could not remove stale PoC source staging tree {path}"
+                    )
+
+    def _normalize_total_budget(self) -> None:
+        """Evict marked entries until the persisted total fits the cap."""
+        cap = settings.poc_source_total_max_mb * _BYTES_PER_MB
+        entries = _marked_entries(self._dest_root)
+        total = sum(_marked_allocation(path) for path in entries)
+        for path in sorted(entries, key=lambda path: path.stat().st_mtime):
+            if total <= cap:
+                break
+            freed = _marked_allocation(path)
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                raise HTTPError(f"Could not evict fetched PoC source {path}") from exc
+            if path.exists():
+                raise HTTPError(f"Could not evict fetched PoC source {path}")
+            total -= freed
+            logger.info("Evicted fetched PoC source %s (%d bytes)", path.name, freed)
+        actual = sum(_marked_allocation(path) for path in _marked_entries(self._dest_root))
+        if actual > cap:
+            raise HTTPError(
+                f"Marked PoC source allocation ({actual} bytes) exceeds the total "
+                f"cap ({cap} bytes) after eviction"
+            )
+
     # -- Internals --
 
     def _dest_for(self, owner: str, repo: str) -> Path:
         """Resolve the extraction directory, refusing to escape the root."""
         self._dest_root.mkdir(parents=True, exist_ok=True)
-        # Both components already match _NAME_RE; safe_path is the belt-and-
-        # braces check that the join stays inside the root.
-        return Path(safe_path(f"{owner}__{repo}", str(self._dest_root)))
+        # Prefix the owner with its length so components containing ``__``
+        # cannot alias another owner/repository pair.
+        cache_name = f"{len(owner)}-{owner}__{repo}"
+        return Path(safe_path(cache_name, str(self._dest_root)))
 
     def _download(self, url: str, max_bytes: int) -> bytes:
         """Stream *url* into memory, aborting past *max_bytes*."""
         resp = self._client.get(url, stream=True, timeout=settings.http_timeout)
-        if resp.status_code != 200:
-            raise HTTPError(f"HTTP {resp.status_code} for {url}", status_code=resp.status_code)
-
-        buf = bytearray()
-        for chunk in resp.iter_content(chunk_size=64 * 1024):
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                resp.close()
-                cap = max_bytes // _BYTES_PER_MB
-                raise ArchiveTooLargeError(
-                    f"Archive exceeds the {cap} MB per-repo cap: {url}. "
-                    "Raise POCMAP_POC_SOURCE_MAX_MB to fetch it."
+        try:
+            if resp.status_code != 200:
+                raise HTTPError(
+                    f"HTTP {resp.status_code} for {url}", status_code=resp.status_code
                 )
-        return bytes(buf)
 
-    def _extract(self, blob: bytes, dest: Path, max_bytes: int) -> int:
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    cap = max_bytes // _BYTES_PER_MB
+                    raise ArchiveTooLargeError(
+                        f"Archive exceeds the {cap} MB per-repo cap: {url}. "
+                        "Raise POCMAP_POC_SOURCE_MAX_MB to fetch it."
+                    )
+            return bytes(buf)
+        finally:
+            resp.close()
+
+    def _extract(self, blob: bytes, dest: Path, max_bytes: int) -> tuple[Path, int]:
         """Unpack *blob* into *dest*, enforcing the extraction budget.
 
-        Unpacks into a sibling staging directory and renames on success, so an
-        interrupted run can never leave a partial tree at *dest* — :meth:`fetch`
-        treats an existing marked directory as a complete cached copy, and a
-        truncated one would be scored as authoritative.
+        Unpacks into a unique sibling staging directory. The caller publishes
+        that directory only after reserving the total budget, so an interrupted
+        run cannot leave a partial tree at *dest*.
 
         The compressed size passing the download cap says nothing about the
         unpacked size, so members are measured *before* extraction and the
         running total is checked against the same cap.
         """
-        staging = dest.with_name(dest.name + _STAGING_SUFFIX)
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir(parents=True, exist_ok=True)
+        staging = Path(
+            tempfile.mkdtemp(
+                prefix=f"{_STAGING_PREFIX}{dest.name}.",
+                suffix=_STAGING_SUFFIX,
+                dir=str(dest.parent),
+            )
+        )
         written = 0
         try:
+            (staging / _STAGING_MARKER).write_text("1", encoding="ascii")
             with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
                 members = []
                 for i, member in enumerate(tar):
@@ -340,8 +467,18 @@ class CodeloadClient:
                     member.uname = member.gname = ""
                     members.append(member)
                 _extractall(tar, staging, members)
-            staging.replace(dest)
-            (dest / _MARKER).write_text("", encoding="utf-8")
+            content_allocation = _tree_allocation(
+                staging,
+                include_root=False,
+                include_marker=False,
+                include_staging_marker=False,
+            )
+            if content_allocation > max_bytes:
+                cap = max_bytes // _BYTES_PER_MB
+                raise ArchiveTooLargeError(
+                    f"Archive expands beyond the {cap} MB per-repo cap. "
+                    "Raise POCMAP_POC_SOURCE_MAX_MB to fetch it."
+                )
         except tarfile.TarError as exc:
             shutil.rmtree(staging, ignore_errors=True)
             raise HTTPError(f"Malformed archive: {exc}") from exc
@@ -350,7 +487,98 @@ class CodeloadClient:
             # most likely way to strand a partial tree.
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        return written
+        return staging, content_allocation
+
+    def _publish(
+        self,
+        staging: Path,
+        dest: Path,
+        content_allocation: int,
+        *,
+        max_bytes: int,
+        owner: str,
+        repo: str,
+        branch: str,
+    ) -> int:
+        """Reserve total budget and atomically publish one completed tree."""
+        allocation, marker = _published_allocation(
+            content_allocation, owner=owner, repo=repo, branch=branch
+        )
+        if allocation > max_bytes:
+            cap_mb = max_bytes // _BYTES_PER_MB
+            raise ArchiveTooLargeError(
+                f"Archive expands beyond the {cap_mb} MB per-repo cap. "
+                "Raise POCMAP_POC_SOURCE_MAX_MB to fetch it."
+            )
+        cap = settings.poc_source_total_max_mb * _BYTES_PER_MB
+        if allocation > cap:
+            raise ArchiveTooLargeError(
+                f"Archive allocation ({allocation} bytes) exceeds the total "
+                f"PoC source cap ({cap} bytes). Raise "
+                "POCMAP_POC_SOURCE_TOTAL_MAX_MB to fetch it."
+            )
+        with self.source_lock():
+            self._normalize_total_budget()
+            entries = _marked_entries(self._dest_root)
+            total = sum(_marked_allocation(path) for path in entries if path != dest)
+            if total + allocation > cap:
+                candidates = sorted(
+                    (path for path in entries if path != dest),
+                    key=lambda path: path.stat().st_mtime,
+                )
+                for path in candidates:
+                    if total + allocation <= cap:
+                        break
+                    freed = _marked_allocation(path)
+                    try:
+                        shutil.rmtree(path)
+                    except OSError as exc:
+                        raise HTTPError(
+                            f"Could not evict fetched PoC source {path}"
+                        ) from exc
+                    if path.exists():
+                        raise HTTPError(f"Could not evict fetched PoC source {path}")
+                    total -= freed
+                    logger.info("Evicted fetched PoC source %s (%d bytes)", path.name, freed)
+            if total + allocation > cap:
+                raise ArchiveTooLargeError(
+                    f"Archive allocation ({allocation} bytes) cannot fit within "
+                    f"the total PoC source cap ({cap} bytes)."
+                )
+
+            # Finalize the marker inside staging, then rename the completed,
+            # marked tree into place atomically. A crash before the rename
+            # leaves a recognizable ``*.partial`` tree for global cleanup.
+            if dest.exists():
+                shutil.rmtree(dest)
+                if dest.exists():
+                    raise HTTPError(f"Could not replace PoC source {dest}")
+            try:
+                (staging / _MARKER).write_bytes(marker)
+                staging.replace(dest)
+            except OSError as exc:
+                raise HTTPError(
+                    f"Could not finalize PoC source publication {dest}"
+                ) from exc
+            _remove_staging_marker(dest)
+            allocation = _marked_allocation(dest)
+            actual = sum(
+                _marked_allocation(path) for path in _marked_entries(self._dest_root)
+            )
+            if actual > cap:
+                try:
+                    shutil.rmtree(dest)
+                except OSError as exc:
+                    raise HTTPError(
+                        f"Could not remove over-cap PoC source {dest}"
+                    ) from exc
+                if dest.exists():
+                    raise HTTPError(f"Could not remove over-cap PoC source {dest}")
+                raise HTTPError(
+                    f"Published PoC source allocation ({actual} bytes) exceeds "
+                    f"the total cap ({cap} bytes)"
+                )
+        return allocation
 
     def _enforce_total_budget(self) -> None:
         """Evict oldest fetched repos until the total cap has headroom.
@@ -361,22 +589,8 @@ class CodeloadClient:
         misconfigured or shared directory would otherwise have its contents
         removed on a routine fetch.
         """
-        cap = settings.poc_source_total_max_mb * _BYTES_PER_MB
-        if not self._dest_root.exists():
-            return
-        entries = [
-            p for p in self._dest_root.iterdir() if p.is_dir() and (p / _MARKER).exists()
-        ]
-        total = sum(_dir_size(p) for p in entries)
-        if total <= cap:
-            return
-        for path in sorted(entries, key=lambda p: p.stat().st_mtime):
-            if total <= cap:
-                break
-            freed = _dir_size(path)
-            shutil.rmtree(path, ignore_errors=True)
-            total -= freed
-            logger.info("Evicted fetched PoC source %s (%d bytes)", path.name, freed)
+        with self.source_lock():
+            self._normalize_total_budget()
 
     def close(self) -> None:
         """Release the underlying HTTP client."""
@@ -392,6 +606,152 @@ class CodeloadClient:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _os_lock(path: Path) -> Iterator[None]:
+    """Acquire an advisory lock that is shared across processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        if sys.platform == "win32":
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        raise HTTPError(f"Could not lock PoC source cache {path}") from exc
+                    time.sleep(_WINDOWS_LOCK_RETRY_SECONDS)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if sys.platform == "win32":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _marked_entries(root: Path) -> list[Path]:
+    """Return only direct, marked extraction directories."""
+    if not root.exists():
+        return []
+    return [
+        path for path in root.iterdir()
+        if path.is_dir() and not path.is_symlink() and (path / _MARKER).is_file()
+    ]
+
+
+def _read_marker(path: Path) -> dict[str, Any] | None:
+    """Read a bounded completion marker, returning only JSON objects."""
+    try:
+        with (path / _MARKER).open(encoding="utf-8") as handle:
+            payload = handle.read(4097)
+        if len(payload) > 4096:
+            return None
+        value = json.loads(payload)
+    except (OSError, ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _marker_matches_repository(path: Path, owner: str, repo: str) -> bool:
+    """Return whether *path* is a completed cache entry for this repository."""
+    marker = _read_marker(path)
+    return marker is not None and (
+        marker.get("owner"), marker.get("repo")
+    ) == (owner, repo)
+
+
+def _remove_staging_marker(path: Path) -> None:
+    """Best-effort recovery after the atomic staging-to-destination rename."""
+    try:
+        (path / _STAGING_MARKER).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        # The completion marker and atomic rename already made this a valid
+        # cache entry. Keep serving it, but account for the leftover marker.
+        logger.warning("Could not remove PoC source staging marker %s: %s", path, exc)
+
+
+def _marked_allocation(path: Path) -> int:
+    """Read persisted allocation, with a safe legacy-marker fallback."""
+    actual = _tree_allocation(path)
+    marker = _read_marker(path)
+    value = marker.get("bytes_allocated") if marker is not None else None
+    if type(value) is int and value >= 0:
+        # Never let a hand-edited or truncated marker under-account the
+        # tree that eviction and cap checks are meant to protect.
+        return max(value, actual)
+    return actual
+
+
+def _published_allocation(
+    content_allocation: int, *, owner: str, repo: str, branch: str
+) -> tuple[int, bytes]:
+    """Return allocation plus marker bytes, including root/marker overhead."""
+    allocation = content_allocation + (2 * _MIN_ENTRY_COST)
+    for _ in range(3):
+        marker = {
+            "version": 1,
+            "owner": owner,
+            "repo": repo,
+            "branch": branch,
+            "bytes_allocated": allocation,
+        }
+        marker_bytes = json.dumps(marker, separators=(",", ":")).encode("utf-8")
+        candidate = content_allocation + _MIN_ENTRY_COST + max(
+            len(marker_bytes), _MIN_ENTRY_COST
+        )
+        if candidate == allocation:
+            return allocation, marker_bytes
+        allocation = candidate
+    return allocation, marker_bytes
+
+
+def _tree_allocation(
+    path: Path,
+    *,
+    include_root: bool = True,
+    include_marker: bool = True,
+    include_staging_marker: bool = True,
+) -> int:
+    """Charge files and directories, including minimum entry costs."""
+    if not path.exists():
+        return 0
+    total = _MIN_ENTRY_COST if include_root else 0
+    root_marker = path / _MARKER
+    root_staging_marker = path / _STAGING_MARKER
+    try:
+        for child in path.rglob("*"):
+            if child.parent == path and child.name.startswith(f"{_MARKER}.tmp-"):
+                continue
+            if child == root_staging_marker and not include_staging_marker:
+                continue
+            try:
+                if child.is_symlink():
+                    continue
+                if child == root_marker:
+                    if include_marker and child.is_file():
+                        total += max(child.stat().st_size, _MIN_ENTRY_COST)
+                    continue
+                if child.is_dir():
+                    total += _MIN_ENTRY_COST
+                elif child.is_file():
+                    total += max(child.stat().st_size, _MIN_ENTRY_COST)
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total
 
 
 def _member_is_contained(name: str) -> bool:
@@ -423,10 +783,3 @@ def _extractall(tar: tarfile.TarFile, dest: Path, members: list[tarfile.TarInfo]
     else:  # pragma: no cover - only on <3.10.12 / <3.11.4
         logger.debug("tarfile data filter unavailable; relying on member validation")
         tar.extractall(dest, members=members)  # noqa: S202 - members pre-validated
-
-
-def _dir_size(path: Path) -> int:
-    """Total size in bytes of everything under *path*."""
-    if not path.exists():
-        return 0
-    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())

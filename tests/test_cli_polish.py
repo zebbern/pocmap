@@ -93,10 +93,12 @@ README_BODY = "# Example PoC\n\nProof-of-concept exploit for CVE-2021-44228.\n"
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("argv", [["--show-completion"], ["--show-completion", "bash"]])
-def test_show_completion_emits_script(argv: list[str]) -> None:
-    """``--show-completion`` (default and explicit shell) prints a non-empty script."""
-    result = runner.invoke(app, argv)
+def test_show_completion_emits_script(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit Bash completion emits a non-empty script without shell detection."""
+    monkeypatch.setenv("_TYPER_COMPLETE_TEST_DISABLE_SHELL_DETECTION", "1")
+
+    result = runner.invoke(app, ["--show-completion", "bash"])
+
     assert result.exit_code == 0, result.output
     assert result.output.strip(), "expected a non-empty completion script"
 

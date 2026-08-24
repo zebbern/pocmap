@@ -309,7 +309,12 @@ def test_get_strips_credentials_on_cross_host_redirect(monkeypatch, no_dns):
     bearer token (GitHub) or API key (NVD) would leak to a redirect target.
     """
     client = HTTPClient(
-        headers={"Authorization": "Bearer SECRET", "apiKey": "NVDKEY", "User-Agent": "x"}
+        headers={
+            "Authorization": "Bearer SECRET",
+            "apiKey": "NVDKEY",
+            "Private-Token": "GITLABKEY",
+            "User-Agent": "x",
+        }
     )
     try:
         seen: list[dict[str, str | None]] = []
@@ -330,10 +335,12 @@ def test_get_strips_credentials_on_cross_host_redirect(monkeypatch, no_dns):
         # First hop (original host) carries the credentials as normal.
         assert seen[0].get("Authorization") == "Bearer SECRET"
         assert seen[0].get("apiKey") == "NVDKEY"
+        assert seen[0].get("Private-Token") == "GITLABKEY"
         # Second hop is a DIFFERENT host: credentials dropped (None == removed
         # from the requests session/request header merge).
         assert seen[1].get("Authorization") is None
         assert seen[1].get("apiKey") is None
+        assert seen[1].get("Private-Token") is None
         # A non-credential header still rides along.
         assert seen[1].get("User-Agent") == "x"
     finally:
@@ -360,6 +367,37 @@ def test_get_keeps_credentials_on_same_host_redirect(monkeypatch, no_dns):
         assert len(seen) == 2
         assert seen[0].get("Authorization") == "Bearer SECRET"
         assert seen[1].get("Authorization") == "Bearer SECRET"  # same host -> kept
+    finally:
+        client.close()
+
+
+def test_get_clears_per_call_auth_and_cookies_on_cross_host_redirect(monkeypatch, no_dns):
+    client = HTTPClient()
+    try:
+        client._session.cert = "session-client.pem"
+        seen: list[dict[str, object]] = []
+
+        def fake_get(url, **kwargs):
+            seen.append(dict(kwargs))
+            if url.endswith("/start"):
+                return _FakeResponse(
+                    status_code=302, location="https://evil.example.net/collect"
+                )
+            return _FakeResponse(status_code=200)
+
+        monkeypatch.setattr(client._session, "get", fake_get)
+        client.get(
+            "https://api.example.com/start",
+            auth=("user", "secret"),
+            cookies={"sid": "private"},
+        )
+
+        assert seen[0]["auth"] == ("user", "secret")
+        assert seen[0]["cookies"] == {"sid": "private"}
+        assert seen[1]["auth"] is not seen[0]["auth"]
+        assert seen[1]["cookies"] == {}
+        assert seen[1]["cert"] == ()
+        assert (seen[1]["headers"] or {}).get("Cookie") == ""
     finally:
         client.close()
 

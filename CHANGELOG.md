@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.1] - 2026-08-24
+
+### Security
+
+- HTTP and SSE MCP transports now require bearer authentication for non-loopback
+  binds and enforce rate limits for the configured operator principal.
+- Credential-bearing HTTP requests bypass the persistent cache, cross-origin
+  redirects strip authentication material, and old header-blind cache entries are
+  unreachable under the versioned key format.
+- HTTP responses are streamed through compressed and decompressed byte limits before
+  parsing or caching, preventing unbounded response materialization.
+- PoC source downloads use process and OS-backed locking, collision-proof cache names,
+  identity-checked completion markers, unique staging directories, crash-recoverable
+  atomic publication, and atomic enforcement of the total source storage cap.
+- Recent-CVE discovery now bounds explicit date spans, NVD pages, candidate counts,
+  and GitHub enrichment work, retains the globally newest bounded candidate set,
+  and reports truncated results as incomplete.
+
+### Fixed
+
+- Rich formatter tests now use deterministic console dimensions across Windows and
+  Linux runners, preserving the visible `Unknown` PoC state regression check.
+
 ## [2.9.0] - 2026-08-10
 
 ### Added
@@ -955,7 +978,8 @@ causes. **`discover` results will shift between confidence tiers** — see *Chan
 - CVE/PoC/exploit-discovery toolkit: a Typer CLI, a FastMCP server exposing 19 tools,
   a synchronous Python API, and the bug-bounty toolkit (checklists, playbooks, scoring).
 
-[Unreleased]: https://github.com/zebbern/pocmap/compare/v2.9.0...HEAD
+[Unreleased]: https://github.com/zebbern/pocmap/compare/v2.9.1...HEAD
+[2.9.1]: https://github.com/zebbern/pocmap/compare/v2.9.0...v2.9.1
 [2.9.0]: https://github.com/zebbern/pocmap/compare/v2.8.2...v2.9.0
 [2.7.0]: https://github.com/zebbern/pocmap/compare/v2.6.7...v2.7.0
 [2.2.0]: https://github.com/zebbern/pocmap/releases/tag/v2.2.0

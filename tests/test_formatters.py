@@ -40,9 +40,15 @@ from pocmap.utils.formatters import (
 
 def _render_text(table: object) -> str:
     """Render a Rich renderable to plain text (styles stripped)."""
-    # ``force_terminal`` keeps width=200 on Windows where record mode otherwise
-    # collapses to a narrow legacy console and truncates CVE / severity cells.
-    console = Console(width=200, record=True, force_terminal=True)
+    # Fix both dimensions and disable Rich's legacy-Windows renderer so a
+    # ``TERM=dumb`` test runner cannot silently replace width=200 with 80.
+    console = Console(
+        width=200,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+    )
     console.print(table)
     return console.export_text()
 

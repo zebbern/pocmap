@@ -331,10 +331,20 @@ def _validate_mcp_command(path: Path, command: str) -> str | None:
     else:
         return None
 
+    async def _skip_network_startup(
+        _transport: str, _host: str, _port: int
+    ) -> None:
+        return None
+
     output = StringIO()
     try:
         with (
             patch.object(mcp_server_module.mcp, "run"),
+            patch.object(
+                mcp_server_module,
+                "_serve_network",
+                _skip_network_startup,
+            ),
             patch.object(mcp_server_module.logger, "info"),
             patch.object(sys, "argv", ["pocmap-mcp", *args]),
             redirect_stdout(output),

@@ -64,6 +64,11 @@ logger = logging.getLogger(__name__)
 _NVD_MAX_RESULTS_PER_PAGE: int = 2000
 _NVD_MAX_DATE_RANGE: timedelta = timedelta(days=120)
 _NVD_WINDOW_STEP: timedelta = timedelta(milliseconds=1)
+_NVD_MAX_PAGES_PER_QUERY: int = 2
+_MAX_RECENT_DATE_RANGE: timedelta = timedelta(days=365)
+_MAX_RECENT_CANDIDATES: int = 1000
+_MAX_POC_CHECKS: int = 100
+_POC_CHECKS_PER_RESULT: int = 10
 
 
 def _nvd_datetime(value: datetime) -> datetime:
@@ -81,6 +86,25 @@ def _format_nvd_datetime(value: datetime) -> str:
     )
 
 
+def _raw_publication_key(cve: dict[str, Any]) -> datetime:
+    """Return a comparable UTC publication timestamp for an NVD CVE row."""
+    published = cve.get("published")
+    if not isinstance(published, str):
+        return datetime.min
+    try:
+        parsed = datetime.fromisoformat(published.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _newest_raw_cves(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order raw NVD candidates newest-first, preserving equal-date order."""
+    return sorted(rows, key=_raw_publication_key, reverse=True)
+
+
 def _nvd_date_windows(
     pub_start: datetime, pub_end: datetime
 ) -> list[tuple[str, str]]:
@@ -89,6 +113,8 @@ def _nvd_date_windows(
     end = _nvd_datetime(pub_end)
     if start > end:
         raise ValueError("NVD publication start cannot be after end")
+    if end - start > _MAX_RECENT_DATE_RANGE:
+        raise ValueError("NVD publication range cannot exceed 365 days")
 
     windows: list[tuple[str, str]] = []
     cursor = start
@@ -201,7 +227,8 @@ class RecentService:
         Args:
             since: Relative time string: ``"1h"``, ``"24h"``, ``"7d"``, ``"30d"``,
                 or any ``"<int>h"`` / ``"<int>d"`` pattern.
-            from_date: Explicit start date (inclusive).
+            from_date: Explicit start date (inclusive). Explicit ranges are
+                limited to 365 calendar days.
             to_date: Explicit end date (inclusive). Defaults to today.
             severity: Filter by CVSS severity levels
                 (e.g., ``["CRITICAL", "HIGH"]``).
@@ -216,17 +243,22 @@ class RecentService:
             filter diagnostics produced by this same call.
 
         Raises:
-            ValueError: If *since* format is invalid or *limit* is out of range.
+            ValueError: If *since* or the explicit date range is invalid.
         """
         # Resolve time window
         if since:
             pub_end = datetime.now(timezone.utc).replace(tzinfo=None)
             pub_start = self._parse_since(since)
         elif from_date:
-            if to_date and from_date > to_date:
+            effective_to_date = to_date or datetime.now(timezone.utc).date()
+            if from_date > effective_to_date:
                 raise ValueError(
                     f"Invalid date range: from_date ({from_date}) "
-                    f"cannot be after to_date ({to_date})."
+                    f"cannot be after to_date ({effective_to_date})."
+                )
+            if (effective_to_date - from_date).days >= 365:
+                raise ValueError(
+                    "Invalid date range. Maximum allowed is 365 days."
                 )
             pub_end = (
                 datetime.combine(to_date, datetime.max.time())
@@ -245,10 +277,16 @@ class RecentService:
             nvd_severities = []
             for sev in severity:
                 sev_upper = sev.strip().upper()
+                normalized_severity: str | None = None
                 if sev_upper in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
-                    nvd_severities.append(sev_upper)
+                    normalized_severity = sev_upper
                 elif sev.lower() in _SEVERITY_MAP:
-                    nvd_severities.append(_SEVERITY_MAP[sev.lower()])
+                    normalized_severity = _SEVERITY_MAP[sev.lower()]
+                if (
+                    normalized_severity is not None
+                    and normalized_severity not in nvd_severities
+                ):
+                    nvd_severities.append(normalized_severity)
             if not nvd_severities:
                 raise ValueError(
                     f"Invalid severity values: {severity!r}. "
@@ -259,15 +297,16 @@ class RecentService:
         limit = max(1, min(100, limit))
 
         # Tail-seeking is authoritative only for pure publication-date ranking.
-        # Any local filter or non-date ranking must inspect the whole window
-        # before applying the caller's output limit.
+        # Local filters and non-date rankings inspect a larger, bounded set of
+        # the newest candidates before applying the caller's output limit.
         requires_full_scan = bool(
             nvd_severities
             or only_with_poc
             or (min_epss is not None and min_epss > 0)
             or sort != "cve_date"
         )
-        fetch_limit: int | None = None if requires_full_scan else limit
+        fetch_limit = _MAX_RECENT_CANDIDATES if requires_full_scan else limit
+        request_limit = fetch_limit + 1 if requires_full_scan else fetch_limit
 
         logger.info(
             "Fetching recent CVEs from %s to %s (severity=%s, kev_only=%s)",
@@ -284,9 +323,29 @@ class RecentService:
             pub_end=pub_end,
             severity=nvd_severities,
             kev_only=kev_only,
-            limit=fetch_limit,
+            limit=request_limit,
             partial_statuses=nvd_partial_statuses,
         )
+        if requires_full_scan:
+            raw_vulns = _newest_raw_cves(raw_vulns)
+        candidate_truncated = bool(
+            requires_full_scan and len(raw_vulns) > _MAX_RECENT_CANDIDATES
+        )
+        if candidate_truncated:
+            raw_vulns = raw_vulns[:_MAX_RECENT_CANDIDATES]
+            nvd_partial_statuses.append(
+                SourceStatus(
+                    name="nvd",
+                    status=FetchStatus.ERROR,
+                    count=len(raw_vulns),
+                    category="partial",
+                    retryable=False,
+                    detail=(
+                        "NVD candidate budget reached; results cover only the "
+                        f"newest {_MAX_RECENT_CANDIDATES} candidates"
+                    ),
+                )
+            )
 
         source_statuses = [
             self._nvd_source_status(raw_vulns, nvd_partial_statuses)
@@ -299,6 +358,8 @@ class RecentService:
             "after_poc": None,
             "returned": 0,
             "poc_check": None,
+            "candidate_limit": fetch_limit,
+            "candidate_truncated": candidate_truncated,
             "sources": [status.to_dict() for status in source_statuses],
             "complete": not nvd_partial_statuses,
         }
@@ -384,9 +445,39 @@ class RecentService:
         # Apply PoC filter
         poc_results: dict[str, tuple[bool | None, list[ExploitSource]]] = {}
         if only_with_poc:
-            cve_infos, poc_check, poc_results = self._filter_by_poc(cve_infos)
+            ordered_candidates = self._sort_results(cve_infos, sort)
+            poc_budget = min(
+                _MAX_POC_CHECKS,
+                max(limit, limit * _POC_CHECKS_PER_RESULT),
+            )
+            candidates_to_check = ordered_candidates[:poc_budget]
+            skipped_candidates = len(ordered_candidates) - len(candidates_to_check)
+            cve_infos, poc_check, poc_results = self._filter_by_poc(
+                candidates_to_check
+            )
+            poc_check["candidate_count"] = len(ordered_candidates)
+            poc_check["checked"] = len(candidates_to_check)
+            poc_check["skipped"] = skipped_candidates
             filter_stats["poc_check"] = poc_check
             filter_stats["after_poc"] = len(cve_infos)
+            if skipped_candidates:
+                source_statuses.append(
+                    SourceStatus(
+                        name="github_poc_search",
+                        status=FetchStatus.ERROR,
+                        count=len(candidates_to_check),
+                        category="partial",
+                        retryable=False,
+                        detail=(
+                            "PoC lookup budget reached; "
+                            f"{skipped_candidates} candidates were not checked"
+                        ),
+                    )
+                )
+                filter_stats["sources"] = [
+                    status.to_dict() for status in source_statuses
+                ]
+                filter_stats["complete"] = False
         else:
             filter_stats["poc_check"] = {
                 "ok": 0,
@@ -552,7 +643,7 @@ class RecentService:
                 break
 
         rows = list(merged.values())
-        return rows if limit is None else rows[:limit]
+        return rows if limit is None else _newest_raw_cves(rows)[:limit]
 
     def _fetch_nvd_window(
         self,
@@ -582,6 +673,7 @@ class RecentService:
         all_vulns: list[dict[str, Any]] = []
         start_index = 0
         expected_total: int | None = None
+        pages_fetched = 0
 
         def record_partial(exc: BaseException) -> None:
             if partial_statuses is None:
@@ -603,6 +695,23 @@ class RecentService:
             )
 
         while limit is None or len(all_vulns) < limit:
+            if pages_fetched >= _NVD_MAX_PAGES_PER_QUERY:
+                if partial_statuses is not None:
+                    partial_statuses.append(
+                        SourceStatus(
+                            name="nvd",
+                            status=FetchStatus.ERROR,
+                            count=len(all_vulns),
+                            category="partial",
+                            retryable=False,
+                            detail=(
+                                "NVD page budget reached after "
+                                f"{_NVD_MAX_PAGES_PER_QUERY} pages"
+                            ),
+                        )
+                    )
+                break
+            pages_fetched += 1
             params: dict[str, str] = {
                 "pubStartDate": pub_start_str,
                 "pubEndDate": pub_end_str,
@@ -975,7 +1084,10 @@ class RecentService:
             cve: CVEInfo,
         ) -> tuple[CVEInfo | None, str, tuple[bool | None, list[ExploitSource]]]:
             try:
-                pocs = self._github.search_pocs(cve.id)
+                # Presence only: one result is sufficient and prevents each
+                # bounded CVE check from spawning the client's default batch
+                # of repository metadata enrichments.
+                pocs = self._github.search_pocs(cve.id, limit=1)
                 if pocs:
                     return cve, "ok", (True, [ExploitSource.GITHUB])
                 return None, "empty", (False, [])
@@ -1093,7 +1205,8 @@ class RecentService:
         sources: list[ExploitSource] = []
 
         try:
-            github_pocs = self._github.search_pocs(cve_id)
+            # Presence only; do not enrich a default batch of repositories.
+            github_pocs = self._github.search_pocs(cve_id, limit=1)
             if github_pocs:
                 sources.append(ExploitSource.GITHUB)
         except Exception as exc:

@@ -18,6 +18,7 @@ Example::
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import io
 import ipaddress
@@ -27,13 +28,14 @@ import socket
 import threading
 import urllib.parse
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal, TypeVar
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from urllib3.util.retry import Retry
 
 from pocmap.config import settings
@@ -65,14 +67,38 @@ BLOCKED_DOMAIN_SUFFIXES = {
 # Max redirect hops to follow while re-validating each one (SSRF safety).
 _MAX_REDIRECTS = 5
 
-# Credential-bearing headers that must be dropped when a redirect crosses to a
-# different origin, so a bearer token / API key / cookie is never replayed to
-# the redirect target. Covers the standard headers ``requests`` itself strips
-# plus ``apiKey`` (the secret header this codebase sends to the NVD API).
-# Compared case-insensitively.
-_SENSITIVE_REDIRECT_HEADERS = frozenset(
-    {"authorization", "proxy-authorization", "cookie", "apikey"}
+# These headers can carry bearer tokens, cookies, or API keys. Their names and
+# only their presence are inspected; values never enter cache keys or logs.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "apikey",
+        "api-key",
+    }
 )
+_CREDENTIAL_HEADER_SUFFIXES = (
+    "-authorization",
+    "-auth",
+    "-token",
+    "-api-key",
+    "-apikey",
+    "-cookie",
+)
+
+
+def _is_credential_header(name: str) -> bool:
+    """Recognize standard and vendor-specific credential header names."""
+    normalized = name.strip().lower().replace("_", "-")
+    return normalized in _CREDENTIAL_HEADERS or normalized.endswith(
+        _CREDENTIAL_HEADER_SUFFIXES
+    )
+
+
+def _no_request_auth(request: requests.PreparedRequest) -> requests.PreparedRequest:
+    """Requests auth hook used to suppress session auth on a redirect hop."""
+    return request
 
 
 def _should_strip_auth(old_url: str, new_url: str) -> bool:
@@ -260,6 +286,12 @@ class HTTPError(PocMapError):
         self.url = url
 
 
+class ResponseTooLargeError(HTTPError):
+    """Raised when an HTTP response exceeds a wire or decoded body limit."""
+
+    pass
+
+
 class RateLimitError(HTTPError):
     """Raised when an upstream signals rate limiting.
 
@@ -397,10 +429,149 @@ def _is_rate_limited(resp: requests.Response) -> bool:
     return False
 
 
-# Ceiling on a decompressed text body. The largest legitimate feed pocmap reads
-# is the EPSS catalogue at ~13 MB decompressed, so this leaves ample headroom
-# while keeping a decompression bomb from exhausting memory.
-_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024
+# Request bodies are materialized only after these limits pass. The wire cap
+# bounds compressed/chunked input; the decoded cap bounds what parsers and the
+# persistent cache receive.
+_MAX_WIRE_BYTES = 64 * 1024 * 1024
+# The largest normal bulk feed is roughly 13 MiB decoded. A 64 MiB ceiling
+# leaves operating headroom without letting response collection alone retain
+# hundreds of megabytes before JSON parsing creates additional objects.
+_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+_BODY_CHUNK_SIZE = 64 * 1024
+
+
+def _close_response(resp: requests.Response) -> None:
+    """Close *resp* without masking the original response-limit error."""
+    with contextlib.suppress(Exception):
+        resp.close()
+
+
+def _body_limit_error(resp: requests.Response, detail: str) -> ResponseTooLargeError:
+    return ResponseTooLargeError(
+        f"HTTP response body exceeds {detail}",
+        status_code=getattr(resp, "status_code", None),
+        url=getattr(resp, "url", None),
+    )
+
+
+def _response_wire_chunks(resp: requests.Response) -> Iterator[bytes]:
+    """Yield response bytes without asking Requests to buffer the body."""
+    raw = getattr(resp, "raw", None)
+    raw_stream = getattr(raw, "stream", None)
+    if callable(raw_stream):
+        yield from raw_stream(_BODY_CHUNK_SIZE, decode_content=False)
+        return
+    iter_content = getattr(resp, "iter_content", None)
+    if callable(iter_content):
+        yield from iter_content(chunk_size=_BODY_CHUNK_SIZE, decode_unicode=False)
+        return
+    # Small test doubles and custom Response implementations may not expose a
+    # stream. Real Requests responses take the raw.stream path above.
+    yield bytes(getattr(resp, "content", b""))
+
+
+def _materialize_response(resp: requests.Response) -> None:
+    """Read and bound *resp*, then restore its normal Response-facing API."""
+    headers = getattr(resp, "headers", {})
+    content_length = headers.get("Content-Length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except (TypeError, ValueError):
+            declared = -1
+        if declared > _MAX_WIRE_BYTES:
+            _close_response(resp)
+            raise _body_limit_error(resp, f"Content-Length {declared} > {_MAX_WIRE_BYTES} wire bytes")
+
+    encodings = [
+        item.strip().lower()
+        for item in str(headers.get("Content-Encoding", "")).split(",")
+        if item.strip()
+    ]
+    encoding = encodings[0] if len(encodings) == 1 else ""
+    if len(encodings) > 1 or encoding not in {"", "identity", "gzip", "x-gzip", "deflate"}:
+        _close_response(resp)
+        raise HTTPError(
+            f"Unsupported HTTP response encoding: {','.join(encodings)}",
+            status_code=getattr(resp, "status_code", None),
+            url=getattr(resp, "url", None),
+        )
+    decoder: Any = None
+    if encoding in {"gzip", "x-gzip"}:
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decoder = zlib.decompressobj()
+
+    wire_size = 0
+    decoded_size = 0
+    raw_parts: list[bytes] = []
+    decoded_parts: list[bytes] = []
+    try:
+        for chunk in _response_wire_chunks(resp):
+            if not chunk:
+                continue
+            wire_size += len(chunk)
+            if wire_size > _MAX_WIRE_BYTES:
+                _close_response(resp)
+                raise _body_limit_error(resp, f"{_MAX_WIRE_BYTES} wire bytes")
+            chunk_bytes = bytes(chunk)
+            if decoder is None:
+                raw_parts.append(chunk_bytes)
+                decoded = chunk_bytes
+            else:
+                try:
+                    decoded = decoder.decompress(
+                        chunk_bytes, max(0, _MAX_DECOMPRESSED_BYTES - decoded_size) + 1
+                    )
+                except zlib.error as exc:
+                    raise HTTPError(
+                        f"Failed to decode HTTP response from {getattr(resp, 'url', '')}",
+                        status_code=getattr(resp, "status_code", None),
+                        url=getattr(resp, "url", None),
+                    ) from exc
+            decoded_size += len(decoded)
+            if decoded_size > _MAX_DECOMPRESSED_BYTES:
+                _close_response(resp)
+                raise _body_limit_error(resp, f"{_MAX_DECOMPRESSED_BYTES} decoded bytes")
+            if decoder is not None:
+                decoded_parts.append(decoded)
+        if decoder is not None:
+            try:
+                tail = decoder.flush()
+            except zlib.error as exc:
+                raise HTTPError(
+                    f"Failed to decode HTTP response from {getattr(resp, 'url', '')}",
+                    status_code=getattr(resp, "status_code", None),
+                    url=getattr(resp, "url", None),
+                ) from exc
+            decoded_size += len(tail)
+            if decoded_size > _MAX_DECOMPRESSED_BYTES:
+                _close_response(resp)
+                raise _body_limit_error(resp, f"{_MAX_DECOMPRESSED_BYTES} decoded bytes")
+            decoded_parts.append(tail)
+
+        raw_body = b"".join(raw_parts)
+        body = b"".join(decoded_parts) if decoder is not None else raw_body
+
+        # Requests.Response uses these fields for its public content/text/json
+        # properties. The assignment keeps that API intact after streaming.
+        resp._content = body
+        resp._content_consumed = True  # type: ignore[attr-defined]
+    except ResponseTooLargeError:
+        raise
+    except HTTPError:
+        _close_response(resp)
+        raise
+    except requests.RequestException:
+        _close_response(resp)
+        raise
+    except (OSError, Urllib3HTTPError) as exc:
+        _close_response(resp)
+        raise HTTPError(
+            f"Failed to read HTTP response from {getattr(resp, 'url', '')}",
+            status_code=getattr(resp, "status_code", None),
+            url=getattr(resp, "url", None),
+        ) from exc
 
 
 def _decode_text_body(resp: requests.Response) -> str:
@@ -570,6 +741,9 @@ class HTTPClient:
         # process trust setting.
         self._session.trust_env = settings.http_trust_env
         self._session.headers.update(self.headers)
+        # Materialization below supports exactly these response encodings. Do
+        # not advertise optional brotli/zstd decoders that may not be installed.
+        self._session.headers["Accept-Encoding"] = "gzip, deflate"
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
         self._lock = threading.Lock()
@@ -590,6 +764,54 @@ class HTTPClient:
             raise HTTPError(
                 f"SSRF: host resolves to a non-public address: {url}", url=url
             )
+
+    def _has_effective_credentials(
+        self,
+        url: str,
+        headers: Mapping[str, Any] | None = None,
+        request_kwargs: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Return whether Requests will send credentials for *url*.
+
+        Shared persistent cache entries are anonymous by design. A client,
+        session, request header, session cookie, or trusted ``.netrc`` entry
+        makes the effective request credentialed, so callers bypass both cache
+        reads and writes. This deliberately does not derive a credential hash:
+        one credential context must never be exposed to another by a collision
+        or a stale anonymous fallback.
+        """
+        effective: dict[str, Any] = {}
+        for source in (self._session.headers, self.headers, headers or {}):
+            for name, value in source.items():
+                effective[name.lower()] = value
+        for name, value in effective.items():
+            if _is_credential_header(name) and value is not None and str(value).strip():
+                return True
+
+        kwargs = request_kwargs or {}
+        if kwargs.get("auth") is not None or kwargs.get("cookies") or kwargs.get("cert"):
+            return True
+
+        if self._session.auth is not None:
+            return True
+        if self._session.cert:
+            return True
+        try:
+            if len(self._session.cookies) > 0:
+                return True
+        except (TypeError, AttributeError):
+            return True
+        if self._session.trust_env:
+            try:
+                # This is the same Requests lookup used when preparing a
+                # request without explicit/session auth.
+                if requests.utils.get_netrc_auth(url) is not None:
+                    return True
+            except OSError:
+                # A malformed/unreadable netrc will not produce auth in
+                # Requests either; let the request surface its own error.
+                pass
+        return False
 
     def _is_offline(self) -> bool:
         """Return whether this client must serve from cache only (no network).
@@ -646,8 +868,10 @@ class HTTPClient:
                     json=payload,
                     headers={**self.headers, "Content-Type": "application/json"},
                     timeout=request_timeout,
+                    stream=True,
                     allow_redirects=False,
                 )
+            _materialize_response(resp)
             logger.debug("POST %s -> %d", host, resp.status_code)
             return resp
         except requests.RequestException as exc:
@@ -668,7 +892,10 @@ class HTTPClient:
             headers: Additional headers merged with defaults.
             params: URL query parameters.
             timeout: Per-request timeout override (falls back to instance default).
-            **kwargs: Additional arguments passed to ``requests.get``.
+            **kwargs: Additional arguments passed to ``requests.get``. Passing
+                ``stream=True`` leaves the body to a caller that enforces its
+                own byte cap and closes the response; ordinary requests are
+                streamed internally and materialized only within fixed limits.
 
         Returns:
             The HTTP response object.
@@ -685,6 +912,7 @@ class HTTPClient:
         # default auto-follow would let a 3xx Location reach an internal host
         # (cloud metadata, localhost) after the initial URL already passed.
         kwargs.pop("allow_redirects", None)
+        stream_response = bool(kwargs.pop("stream", False))
 
         current_url = url
         current_params = params
@@ -697,6 +925,7 @@ class HTTPClient:
                         headers=merged_headers,
                         params=current_params,
                         timeout=request_timeout,
+                        stream=True,
                         allow_redirects=False,
                         **kwargs,
                     )
@@ -710,16 +939,34 @@ class HTTPClient:
                         # session-level copy during requests' header merge.
                         if _should_strip_auth(current_url, next_url):
                             for _name in list(merged_headers):
-                                if _name.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                                if _is_credential_header(_name):
                                     merged_headers[_name] = None
+                            # Always override these request settings on the
+                            # next hop: session-level auth/cookies may exist
+                            # even when the original call supplied no kwargs.
+                            kwargs["auth"] = _no_request_auth
+                            kwargs["cookies"] = {}
+                            # ``None`` would fall back to ``Session.cert``.
+                            # An empty tuple is a false, explicit override that
+                            # Requests will not pass to the redirected origin.
+                            kwargs["cert"] = ()
+                            # Session cookies are merged after request cookies
+                            # by Requests. An explicit empty Cookie header
+                            # prevents that session jar from being replayed.
+                            merged_headers["Cookie"] = ""
+                        _close_response(resp)
                         current_url = next_url
                         current_params = None  # query is carried in the target
                         continue
+                    if not stream_response:
+                        _materialize_response(resp)
                     logger.debug("GET %s -> %d", current_url, resp.status_code)
                     # Distinguish throttling from a generic failure so callers
                     # can report RATE_LIMITED instead of masking it as "empty".
                     # urllib3 already retried 429/5xx before we get here.
                     if _is_rate_limited(resp):
+                        if stream_response:
+                            _close_response(resp)
                         raise RateLimitError(
                             f"Rate limited by upstream (HTTP {resp.status_code})",
                             status_code=resp.status_code,
@@ -771,8 +1018,9 @@ class HTTPClient:
         """
         cache = _get_cache()
         offline = self._is_offline()
+        credentialed = self._has_effective_credentials(url, headers, kwargs)
         cache_key: str | None = None
-        if cache.enabled and not no_cache:
+        if cache.enabled and not no_cache and not credentialed:
             cache_key = HTTPCache.make_key("GET", url, params)
             # Offline reads are side-effect-free (peek) and serve stale entries
             # (air-gapped runs can't refresh, so stale beats nothing); online
@@ -792,6 +1040,10 @@ class HTTPClient:
             # never a silent empty ``default``.
             raise OfflineError(f"offline: no cached response for {url}", url=url)
 
+        # Parsing/cache helpers always materialize through the bounded path.
+        # A caller that needs streaming must use ``get`` and enforce its own
+        # byte cap, as the codeload client does.
+        kwargs.pop("stream", None)
         resp = self.get(url, headers=headers, params=params, timeout=timeout, **kwargs)
         if resp.status_code == 404:
             return default
@@ -816,6 +1068,10 @@ class HTTPClient:
                     url=url,
                 ) from exc
             return default
+        if cache_key is not None and self._has_effective_credentials(
+            str(getattr(resp, "url", url)), headers, kwargs
+        ):
+            cache_key = None
         if cache_key is not None:
             cache.set(cache_key, resp.text, status=resp.status_code)
         return data
@@ -856,8 +1112,9 @@ class HTTPClient:
         """
         cache = _get_cache()
         offline = self._is_offline()
+        credentialed = self._has_effective_credentials(url, headers, kwargs)
         cache_key: str | None = None
-        if cache.enabled and not no_cache:
+        if cache.enabled and not no_cache and not credentialed:
             cache_key = HTTPCache.make_key("GET", url, params)
             # Offline reads are side-effect-free (peek) and serve stale entries
             # (air-gapped runs can't refresh, so stale beats nothing); online
@@ -873,6 +1130,8 @@ class HTTPClient:
             # never a silent empty ``default``.
             raise OfflineError(f"offline: no cached response for {url}", url=url)
 
+        # Parsing/cache helpers always materialize through the bounded path.
+        kwargs.pop("stream", None)
         resp = self.get(url, headers=headers, params=params, timeout=timeout, **kwargs)
         if resp.status_code == 404:
             return default
@@ -884,6 +1143,10 @@ class HTTPClient:
                 url=url,
             )
         text = _decode_text_body(resp)
+        if cache_key is not None and self._has_effective_credentials(
+            str(getattr(resp, "url", url)), headers, kwargs
+        ):
+            cache_key = None
         if cache_key is not None and resp.status_code == 200:
             cache.set(cache_key, text, status=resp.status_code)
         return text
@@ -930,8 +1193,9 @@ class HTTPClient:
         """
         cache = _get_cache()
         offline = self._is_offline()
+        credentialed = self._has_effective_credentials(url, headers)
         cache_key: str | None = None
-        if cache.enabled and not no_cache:
+        if cache.enabled and not no_cache and not credentialed:
             cache_key = HTTPCache.make_key("POST", url, body=payload)
             cached_body = (
                 cache.peek(cache_key, allow_stale=True) if offline else cache.get(cache_key)
@@ -954,8 +1218,10 @@ class HTTPClient:
                     json=payload,
                     headers=merged_headers,
                     timeout=request_timeout,
+                    stream=True,
                     allow_redirects=False,
                 )
+            _materialize_response(resp)
         except requests.RequestException as exc:
             logger.error("POST %s failed: %s", url, exc)
             raise HTTPError(str(exc), url=url) from exc

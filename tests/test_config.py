@@ -139,3 +139,30 @@ def test_dotenv_is_discovered_from_the_working_directory(
     monkeypatch.setattr(cfg, "PROJECT_ROOT", tmp_path / "nonexistent")
 
     assert cfg._build_settings().http_timeout == 7
+
+
+def test_mcp_network_settings_are_loaded_from_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pocmap.config as cfg
+
+    (tmp_path / ".env").write_text(
+        "POCMAP_MCP_AUTH_TOKEN=dotenv-secret\n"
+        "POCMAP_MCP_RATE_LIMIT=17\n"
+        "POCMAP_MCP_RATE_WINDOW_SECONDS=23\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", tmp_path / "nonexistent")
+    for name in (
+        "POCMAP_MCP_AUTH_TOKEN",
+        "POCMAP_MCP_RATE_LIMIT",
+        "POCMAP_MCP_RATE_WINDOW_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    built = cfg._build_settings()
+
+    assert built.mcp_auth_token == "dotenv-secret"
+    assert built.mcp_rate_limit == 17
+    assert built.mcp_rate_window_seconds == 23

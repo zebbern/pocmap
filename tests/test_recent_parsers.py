@@ -103,9 +103,11 @@ def test_only_with_poc_reuses_filter_lookup(monkeypatch: pytest.MonkeyPatch) -> 
     class _GitHub:
         def __init__(self) -> None:
             self.calls = 0
+            self.limits: list[int | None] = []
 
-        def search_pocs(self, _cve_id: str) -> list[object]:
+        def search_pocs(self, _cve_id: str, limit: int | None = None) -> list[object]:
             self.calls += 1
+            self.limits.append(limit)
             return [object()]
 
     service = RecentService.__new__(RecentService)
@@ -131,11 +133,12 @@ def test_only_with_poc_reuses_filter_lookup(monkeypatch: pytest.MonkeyPatch) -> 
     assert len(results) == 1
     assert results[0].has_poc is True
     assert github.calls == 1
+    assert github.limits == [1]
 
 
 def test_only_with_poc_retains_unknown_when_github_fails() -> None:
     class _GitHub:
-        def search_pocs(self, _cve_id: str) -> list[object]:
+        def search_pocs(self, _cve_id: str, **_kwargs: object) -> list[object]:
             raise HTTPError("github unavailable", status_code=503)
 
     service = RecentService.__new__(RecentService)
@@ -153,7 +156,7 @@ def test_only_with_poc_retains_unknown_when_github_fails() -> None:
 
 def test_poc_check_failure_is_unknown_not_false() -> None:
     class _GitHub:
-        def search_pocs(self, _cve_id: str) -> list[object]:
+        def search_pocs(self, _cve_id: str, **_kwargs: object) -> list[object]:
             raise HTTPError("github unavailable", status_code=503)
 
     service = RecentService.__new__(RecentService)
@@ -167,7 +170,7 @@ def test_poc_check_failure_is_unknown_not_false() -> None:
 
 def test_poc_check_offline_is_unknown_not_an_aborted_result() -> None:
     class _GitHub:
-        def search_pocs(self, _cve_id: str) -> list[object]:
+        def search_pocs(self, _cve_id: str, **_kwargs: object) -> list[object]:
             raise OfflineError("not cached")
 
     service = RecentService.__new__(RecentService)
@@ -376,6 +379,42 @@ def test_nvd_fetch_seeks_newest_tail_when_total_exceeds_limit() -> None:
     assert transport.start_indexes == [0, 3]
 
 
+def test_nvd_fetch_stops_at_page_budget_and_reports_partial() -> None:
+    class _HTTP:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_json(
+            self, *_args: object, **kwargs: object
+        ) -> dict[str, object]:
+            self.calls += 1
+            params = kwargs["params"]
+            assert isinstance(params, dict)
+            start_index = int(params["startIndex"])
+            return {
+                "totalResults": 10,
+                "vulnerabilities": [
+                    {"cve": {"id": f"CVE-2024-{start_index + 1:04d}"}}
+                ],
+            }
+
+    service = RecentService.__new__(RecentService)
+    transport = _HTTP()
+    service._client = transport
+    partial: list[SourceStatus] = []
+
+    rows = service._fetch_nvd_window(
+        "start", "end", None, False, 1, None, partial
+    )
+
+    assert transport.calls == 2
+    assert len(rows) == 2
+    assert len(partial) == 1
+    assert partial[0].status is FetchStatus.ERROR
+    assert partial[0].category == "partial"
+    assert "page budget" in (partial[0].detail or "")
+
+
 @pytest.mark.parametrize("api_key", [None, "test-nvd-api-key"])
 def test_nvd_fetch_uses_same_bounded_v2_page_size(
     monkeypatch: pytest.MonkeyPatch,
@@ -466,7 +505,7 @@ def test_find_recent_exposes_request_local_nvd_partial_health(
             return set()
 
     class _GitHub:
-        def search_pocs(self, _cve_id: str) -> list[object]:
+        def search_pocs(self, _cve_id: str, **_kwargs: object) -> list[object]:
             return []
 
     service = RecentService.__new__(RecentService)
@@ -516,7 +555,7 @@ def test_find_recent_marks_nvd_conversion_loss_incomplete(
             return set()
 
     class _GitHub:
-        def search_pocs(self, _cve_id: str) -> list[object]:
+        def search_pocs(self, _cve_id: str, **_kwargs: object) -> list[object]:
             return []
 
     service = RecentService.__new__(RecentService)
@@ -566,7 +605,7 @@ def test_epss_failure_is_degraded_unless_filter_requires_it(
             return set()
 
     class _GitHub:
-        def search_pocs(self, _cve_id: str) -> list[object]:
+        def search_pocs(self, _cve_id: str, **_kwargs: object) -> list[object]:
             return []
 
     service = RecentService.__new__(RecentService)
@@ -604,7 +643,7 @@ def test_epss_failure_is_degraded_unless_filter_requires_it(
         {"only_with_poc": True},
     ],
 )
-def test_post_processing_scans_full_window_before_output_limit(
+def test_post_processing_scans_bounded_candidates_before_output_limit(
     monkeypatch: pytest.MonkeyPatch,
     query: dict[str, object],
 ) -> None:
@@ -616,7 +655,7 @@ def test_post_processing_scans_full_window_before_output_limit(
             return set()
 
     class _GitHub:
-        def search_pocs(self, cve_id: str) -> list[object]:
+        def search_pocs(self, cve_id: str, **_kwargs: object) -> list[object]:
             return [object()] if cve_id == "CVE-2024-0005" else []
 
     service = RecentService.__new__(RecentService)
@@ -645,11 +684,11 @@ def test_post_processing_scans_full_window_before_output_limit(
         since="24h", limit=1, **query
     )
 
-    assert seen_limit == [None]
+    assert seen_limit == [recent_module._MAX_RECENT_CANDIDATES + 1]
     assert [row.cve_info.id for row in result.results] == ["CVE-2024-0005"]
 
 
-def test_severity_sort_scans_full_window_before_global_limit(
+def test_severity_sort_scans_bounded_candidates_before_global_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class _Feeds:
@@ -660,7 +699,7 @@ def test_severity_sort_scans_full_window_before_global_limit(
             return set()
 
     class _GitHub:
-        def search_pocs(self, _cve_id: str) -> list[object]:
+        def search_pocs(self, _cve_id: str, **_kwargs: object) -> list[object]:
             return []
 
     service = RecentService.__new__(RecentService)
@@ -698,7 +737,7 @@ def test_severity_sort_scans_full_window_before_global_limit(
         since="24h", sort="severity", limit=1
     )
 
-    assert seen_limit == [None]
+    assert seen_limit == [recent_module._MAX_RECENT_CANDIDATES + 1]
     assert [row.cve_info.id for row in result.results] == ["CVE-2024-9999"]
 
 
@@ -709,6 +748,29 @@ def test_find_recent_rejects_invalid_severity_before_fetch() -> None:
         service.find_recent_cves(since="24h", severity=["urgent"])
 
 
+def test_find_recent_deduplicates_severity_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = RecentService.__new__(RecentService)
+    observed: list[list[str] | None] = []
+
+    def fake_fetch(
+        *, severity: list[str] | None, **_kwargs: object
+    ) -> list[dict[str, object]]:
+        observed.append(severity)
+        return []
+
+    monkeypatch.setattr(service, "_fetch_recent_from_nvd", fake_fetch)
+
+    service.find_recent_cves(
+        since="24h",
+        severity=["HIGH", "high", "HIGH"] * 50,
+        limit=1,
+    )
+
+    assert observed == [["HIGH"]]
+
+
 def test_find_recent_rejects_reversed_date_range_before_fetch() -> None:
     service = RecentService.__new__(RecentService)
 
@@ -717,6 +779,173 @@ def test_find_recent_rejects_reversed_date_range_before_fetch() -> None:
             from_date=date(2024, 1, 2),
             to_date=date(2024, 1, 1),
         )
+
+
+def test_find_recent_rejects_explicit_range_over_365_days_before_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = RecentService.__new__(RecentService)
+    fetched = False
+
+    def fake_fetch(**_kwargs: object) -> list[dict[str, object]]:
+        nonlocal fetched
+        fetched = True
+        return []
+
+    monkeypatch.setattr(service, "_fetch_recent_from_nvd", fake_fetch)
+
+    with pytest.raises(ValueError, match="Maximum allowed is 365 days"):
+        service.find_recent_cves(
+            from_date=date(2024, 1, 1),
+            to_date=date(2025, 1, 1),
+        )
+
+    assert fetched is False
+
+
+def test_full_scan_candidate_budget_keeps_newest_and_reports_partial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Feeds:
+        def epss_scores(self) -> dict[str, float]:
+            return {}
+
+        def kev_ids(self) -> set[str]:
+            return set()
+
+    class _GitHub:
+        def search_pocs(self, _cve_id: str, **_kwargs: object) -> list[object]:
+            return []
+
+    service = RecentService.__new__(RecentService)
+    service._nvd = object()
+    service._cveorg = _Feeds()
+    service._github = _GitHub()
+    seen_limit: list[int | None] = []
+    monkeypatch.setattr(
+        recent_module, "_MAX_RECENT_CANDIDATES", 3, raising=False
+    )
+
+    def fake_fetch(
+        *, limit: int | None, **_kwargs: object
+    ) -> list[dict[str, str]]:
+        seen_limit.append(limit)
+        return [
+            {
+                "id": f"CVE-2024-{index:04d}",
+                "published": f"2024-01-{index:02d}T00:00:00.000Z",
+            }
+            for index in range(1, 5)
+        ]
+
+    monkeypatch.setattr(service, "_fetch_recent_from_nvd", fake_fetch)
+    monkeypatch.setattr(
+        service,
+        "_convert_raw_cve",
+        lambda raw, **_kwargs: CVEInfo(id=raw["id"]),
+    )
+
+    result = service.find_recent_cves_with_stats(
+        since="24h", sort="severity", limit=1
+    )
+
+    assert seen_limit == [4]
+    assert result.filter_stats["complete"] is False
+    assert result.filter_stats["candidate_truncated"] is True
+    assert [row.cve_info.id for row in result.results] == ["CVE-2024-0004"]
+    assert any(
+        source["source"] == "nvd"
+        and source["category"] == "partial"
+        and "candidate budget" in source["detail"]
+        for source in result.filter_stats["sources"]
+    )
+
+
+def test_exact_candidate_budget_is_not_reported_as_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = RecentService.__new__(RecentService)
+    service._nvd = object()
+    service._cveorg = type(
+        "_Feeds",
+        (),
+        {"epss_scores": lambda self: {}, "kev_ids": lambda self: set()},
+    )()
+    service._github = type(
+        "_GitHub",
+        (),
+        {"search_pocs": lambda self, _cve_id, **_kwargs: []},
+    )()
+    monkeypatch.setattr(recent_module, "_MAX_RECENT_CANDIDATES", 3)
+    monkeypatch.setattr(
+        service,
+        "_fetch_recent_from_nvd",
+        lambda **_kwargs: [
+            {"id": f"CVE-2024-{index:04d}"} for index in range(1, 4)
+        ],
+    )
+    monkeypatch.setattr(
+        service,
+        "_convert_raw_cve",
+        lambda raw, **_kwargs: CVEInfo(id=raw["id"]),
+    )
+
+    result = service.find_recent_cves_with_stats(
+        since="24h", sort="severity", limit=1
+    )
+
+    assert result.filter_stats["candidate_truncated"] is False
+    assert result.filter_stats["complete"] is True
+
+
+def test_only_with_poc_bounds_fanout_and_reports_skipped_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Feeds:
+        def epss_scores(self) -> dict[str, float]:
+            return {}
+
+        def kev_ids(self) -> set[str]:
+            return set()
+
+    class _GitHub:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.limits: list[int | None] = []
+
+        def search_pocs(self, _cve_id: str, limit: int | None = None) -> list[object]:
+            self.calls += 1
+            self.limits.append(limit)
+            return []
+
+    service = RecentService.__new__(RecentService)
+    service._nvd = object()
+    service._cveorg = _Feeds()
+    github = _GitHub()
+    service._github = github
+    monkeypatch.setattr(
+        service,
+        "_fetch_recent_from_nvd",
+        lambda **_kwargs: [
+            {"id": f"CVE-2024-{index:04d}"}
+            for index in range(1, 151)
+        ],
+    )
+    monkeypatch.setattr(
+        service,
+        "_convert_raw_cve",
+        lambda raw, **_kwargs: CVEInfo(id=raw["id"]),
+    )
+
+    result = service.find_recent_cves_with_stats(
+        since="24h", only_with_poc=True, limit=1
+    )
+
+    assert github.calls == 10
+    assert github.limits == [1] * 10
+    assert result.filter_stats["complete"] is False
+    assert result.filter_stats["poc_check"]["checked"] == 10
+    assert result.filter_stats["poc_check"]["skipped"] == 140
 
 
 # ---------------------------------------------------------------------------
