@@ -1,6 +1,6 @@
 # PocMap
 
-[![Version](https://img.shields.io/badge/version-2.9.0-blue.svg)](https://github.com/zebbern/pocmap)
+[![Version](https://img.shields.io/badge/version-2.9.1-blue.svg)](https://github.com/zebbern/pocmap)
 [![PyPI](https://img.shields.io/pypi/v/pocmap.svg)](https://pypi.org/project/pocmap/)
 [![Docs](https://img.shields.io/badge/docs-zebbern.github.io-blue.svg)](https://zebbern.github.io/pocmap/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
@@ -86,9 +86,24 @@ python -m pocmap.mcp_server
 
 # Other transports / flags
 pocmap-mcp --transport sse
-pocmap-mcp --transport http --host 0.0.0.0 --port 9000
+pocmap-mcp --transport http --host 127.0.0.1 --port 9000
+# Non-loopback HTTP/SSE requires a bearer token
+POCMAP_MCP_AUTH_TOKEN='replace-with-a-long-random-token' \
+  pocmap-mcp --transport http --host 0.0.0.0 --port 9000
 pocmap-mcp --debug
 ```
+
+STDIO does not use MCP HTTP authentication. Network transports allow an
+unauthenticated loopback bind (`127.0.0.1`, `localhost`, or `::1`). Any other
+bind address requires `POCMAP_MCP_AUTH_TOKEN`; when set, every HTTP and SSE
+request must send `Authorization: Bearer <token>`. The server does not log the
+token. Network requests are rate-limited per authenticated principal by default
+to 60 requests per 60 seconds. Set `POCMAP_MCP_RATE_LIMIT` and
+`POCMAP_MCP_RATE_WINDOW_SECONDS` to change those limits. Bearer tokens are
+credentials: use HTTPS or a trusted TLS-terminating ingress before exposing a
+non-loopback bind. The built-in listener does not provide TLS.
+The configured token is the single operator principal authorized to call all
+MCP tools; invalid credentials are rate-limited separately by client address.
 
 ### MCP Tools (22 Total)
 

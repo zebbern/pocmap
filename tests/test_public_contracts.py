@@ -190,11 +190,11 @@ def test_mcp_http_alias_and_bind_args_reach_sdk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: dict[str, object] = {}
-    monkeypatch.setattr(
-        mcp_server_module.mcp,
-        "run",
-        lambda **kwargs: seen.update(kwargs),
-    )
+
+    async def fake_serve_network(transport: str, host: str, port: int) -> None:
+        seen.update({"transport": transport, "host": host, "port": port})
+
+    monkeypatch.setattr(mcp_server_module, "_serve_network", fake_serve_network)
     monkeypatch.setattr(
         sys,
         "argv",

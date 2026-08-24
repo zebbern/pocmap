@@ -58,6 +58,9 @@ logger = logging.getLogger(__name__)
 # HTTP cache never collides with other consumers of the cache directory.
 _HTTP_SUBDIR = "http"
 _ENTRY_SUFFIX = ".json"
+_MAX_ENTRY_BYTES = 64 * 1024 * 1024
+_CACHE_KEY_VERSION = "2"
+_JSON_SIZE_CHUNK_CHARS = 64 * 1024
 
 
 def _normalize_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -75,6 +78,8 @@ class HTTPCache:
         ttl: Default freshness window, in seconds, for newly written entries.
         max_bytes: Total on-disk cap (bytes). ``<= 0`` disables eviction.
         enabled: When ``False``, :meth:`get`/:meth:`set` are no-ops (always a miss).
+        max_entry_bytes: Maximum serialized JSON entry size. ``<= 0`` disables
+            the per-entry limit.
     """
 
     def __init__(
@@ -83,11 +88,13 @@ class HTTPCache:
         ttl: int = DEFAULT_CACHE_TTL,
         max_bytes: int = DEFAULT_CACHE_MAX_MB * 1024 * 1024,
         enabled: bool = True,
+        max_entry_bytes: int = _MAX_ENTRY_BYTES,
     ) -> None:
         self._dir = Path(cache_dir) / _HTTP_SUBDIR
         self.ttl = ttl
         self.max_bytes = max_bytes
         self.enabled = enabled
+        self.max_entry_bytes = max_entry_bytes
         self._lock = threading.Lock()
 
     @classmethod
@@ -241,6 +248,11 @@ class HTTPCache:
             "ttl": self.ttl if ttl is None else ttl,
             "body": value,
         }
+        limits = [limit for limit in (self.max_entry_bytes, self.max_bytes) if limit > 0]
+        serialized_limit = min(limits) if limits else 0
+        if serialized_limit and _serialized_entry_size(entry, serialized_limit) > serialized_limit:
+            logger.debug("serialized cache entry exceeds size limit; skipping %s", key)
+            return
         with self._lock:
             try:
                 self._dir.mkdir(parents=True, exist_ok=True)
@@ -265,7 +277,11 @@ class HTTPCache:
 
     def _path_for(self, key: str) -> Path:
         """Resolve the on-disk path for *key*, guarded against traversal."""
-        return Path(safe_path(f"{key}{_ENTRY_SUFFIX}", base_dir=str(self._dir)))
+        # Scope all entries to the current cache format. Existing entries from
+        # releases that did not distinguish credential contexts become
+        # unreachable without a destructive startup sweep or a legacy fallback.
+        scoped = hashlib.sha256(f"{_CACHE_KEY_VERSION}:{key}".encode()).hexdigest()
+        return Path(safe_path(f"{scoped}{_ENTRY_SUFFIX}", base_dir=str(self._dir)))
 
     def _atomic_write(self, path: Path, entry: dict[str, Any]) -> None:
         """Write *entry* as JSON to *path* atomically (temp file + os.replace)."""
@@ -315,3 +331,19 @@ class HTTPCache:
             return True
         except OSError:
             return False
+
+
+def _serialized_entry_size(entry: dict[str, Any], stop_after: int) -> int:
+    """Measure the JSON envelope without materializing an expanded body copy."""
+    body = entry.get("body")
+    if not isinstance(body, str):
+        return stop_after + 1
+    template = {**entry, "body": ""}
+    total = len(json.dumps(template).encode("utf-8"))
+    for offset in range(0, len(body), _JSON_SIZE_CHUNK_CHARS):
+        encoded = json.dumps(body[offset : offset + _JSON_SIZE_CHUNK_CHARS])
+        # The empty body already contributed its two surrounding JSON quotes.
+        total += len(encoded.encode("utf-8")) - 2
+        if total > stop_after:
+            break
+    return total

@@ -17,8 +17,16 @@ in-memory.
 
 from __future__ import annotations
 
+import errno
 import io
+import json
+import multiprocessing as mp
+import sys
 import tarfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -86,6 +94,13 @@ def _client(tmp_path: Path, blob: bytes | Exception, status: int = 200) -> Codel
 
     http.get.side_effect = fake_get
     return CodeloadClient(http_client=http, dest_root=tmp_path / "poc-source")
+
+
+def _hold_source_lock_in_child(root: str, ready: Any, release: Any) -> None:
+    client = CodeloadClient(http_client=MagicMock(), dest_root=Path(root))
+    with client.source_lock():
+        ready.send(True)
+        release.recv()
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +245,24 @@ def test_oversized_download_is_aborted(
         client.fetch("owner", "repo")
 
 
+@pytest.mark.parametrize("status", [200, 404])
+def test_download_always_closes_stream(tmp_path: Path, enabled: None, status: int) -> None:
+    response = MagicMock()
+    response.status_code = status
+    response.iter_content.return_value = [b"archive"]
+    http = MagicMock()
+    http.get.return_value = response
+    client = CodeloadClient(http_client=http, dest_root=tmp_path / "poc-source")
+
+    if status == 200:
+        assert client._download("https://codeload.github.com/o/r", 1024) == b"archive"
+    else:
+        with pytest.raises(HTTPError, match="HTTP 404"):
+            client._download("https://codeload.github.com/o/r", 1024)
+
+    response.close.assert_called_once_with()
+
+
 def test_decompression_bomb_is_stopped_on_extracted_size(
     tmp_path: Path, enabled: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -253,7 +286,7 @@ def test_failed_extraction_leaves_no_partial_tree(
 
     with pytest.raises(HTTPError):
         client.fetch("owner", "repo")
-    assert not (tmp_path / "poc-source" / "owner__repo").exists()
+    assert not client._dest_for("owner", "repo").exists()
 
 
 def test_malformed_archive_is_reported_not_crashed(tmp_path: Path, enabled: None) -> None:
@@ -289,6 +322,56 @@ def test_second_fetch_reuses_the_extracted_copy(tmp_path: Path, enabled: None) -
     assert first.cached is False
     assert second.cached is True
     assert second.path == first.path
+
+
+def test_repository_identity_cannot_collide_in_cache_path(
+    tmp_path: Path, enabled: None
+) -> None:
+    first_client = _client(tmp_path, _tar_bytes({"repo/first.py": b"first"}))
+    second_client = _client(tmp_path, _tar_bytes({"repo/second.py": b"second"}))
+
+    first = first_client.fetch("a__b", "c")
+    second = second_client.fetch("a", "b__c")
+
+    assert first.path != second.path
+    assert second.cached is False
+    assert (second.path / "repo" / "second.py").read_bytes() == b"second"
+
+
+def test_cache_hit_validates_completion_marker_identity(
+    tmp_path: Path, enabled: None
+) -> None:
+    client = _client(tmp_path, _tar_bytes({"repo/exploit.py": b"x"}))
+    first = client.fetch("owner", "repo")
+    marker_path = first.path / ".pocmap-fetch"
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    marker["owner"] = "other"
+    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+
+    second = client.fetch("owner", "repo")
+
+    assert second.cached is False
+    repaired = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert (repaired["owner"], repaired["repo"]) == ("owner", "repo")
+
+
+def test_completion_marker_read_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read_sizes: list[int] = []
+
+    class _Reader(io.StringIO):
+        def read(self, size: int = -1) -> str:
+            read_sizes.append(size)
+            return super().read(size)
+
+    def fake_open(_path: Path, **_kwargs: object) -> _Reader:
+        return _Reader("{}" + ("x" * 4096))
+
+    monkeypatch.setattr(Path, "open", fake_open)
+
+    assert codeload_mod._read_marker(tmp_path) is None
+    assert read_sizes == [4097]
 
 
 def test_falls_back_to_master_when_main_is_missing(tmp_path: Path, enabled: None) -> None:
@@ -386,12 +469,11 @@ def test_unmarked_directory_is_not_treated_as_cached(
     tmp_path: Path, enabled: None
 ) -> None:
     """A tree without the completion marker is partial or foreign, not cached."""
-    root = tmp_path / "poc-source"
-    stale = root / "owner__repo"
+    client = _client(tmp_path, _tar_bytes({"repo/exploit.py": b"complete"}))
+    stale = client._dest_for("owner", "repo")
     stale.mkdir(parents=True)
     (stale / "truncated.py").write_text("half a file")
 
-    client = _client(tmp_path, _tar_bytes({"repo/exploit.py": b"complete"}))
     src = client.fetch("owner", "repo")
 
     assert src.cached is False
@@ -564,3 +646,410 @@ def test_total_budget_evicts_oldest_first(
 
     assert not (root / "old__a").exists()
     assert (root / "new__b").exists()
+
+
+def test_concurrent_same_repo_fetches_share_one_download(
+    tmp_path: Path, enabled: None
+) -> None:
+    """Fetch/reuse is serialized per repository across client instances."""
+    blob = _tar_bytes({"repo/exploit.py": b"x"})
+    http = MagicMock()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def fake_get(url: str, **_: Any) -> Any:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        time.sleep(0.05)
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.iter_content.return_value = [blob]
+        return resp
+
+    http.get.side_effect = fake_get
+    clients = [
+        CodeloadClient(http_client=http, dest_root=tmp_path / "poc-source")
+        for _ in range(2)
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda c: c.fetch("owner", "repo"), clients))
+
+    assert calls == 1
+    assert {result.path for result in results} == {clients[0]._dest_for("owner", "repo")}
+
+
+def test_total_budget_is_reserved_before_concurrent_publication(
+    tmp_path: Path, enabled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent repositories cannot publish marked trees over the total cap."""
+    _patch_settings(
+        monkeypatch,
+        allow_fetch_poc_source=True,
+        poc_source_max_mb=2,
+        poc_source_total_max_mb=1,
+    )
+    blobs = {
+        "a": _tar_bytes({"repo/a.bin": b"a" * (700 * 1024)}),
+        "b": _tar_bytes({"repo/b.bin": b"b" * (700 * 1024)}),
+    }
+    http = MagicMock()
+    def fake_get(url: str, **_: Any) -> Any:
+        repo = "a" if "/a/" in url else "b"
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.iter_content.return_value = [blobs[repo]]
+        return resp
+
+    http.get.side_effect = fake_get
+    clients = [
+        CodeloadClient(http_client=http, dest_root=tmp_path / "poc-source")
+        for _ in range(2)
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(client.fetch, "owner", repo)
+            for client, repo in zip(clients, ("a", "b"), strict=True)
+        ]
+        outcomes = [future.exception() for future in futures]
+
+    assert outcomes == [None, None]
+    marked = list((tmp_path / "poc-source").glob("*/.pocmap-fetch"))
+    assert len(marked) == 1
+    marker = json.loads(marked[0].read_text(encoding="utf-8"))
+    assert marker["bytes_allocated"] <= 1024 * 1024
+
+
+def test_entry_larger_than_total_cap_is_rejected_without_publishing(
+    tmp_path: Path, enabled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_settings(
+        monkeypatch,
+        allow_fetch_poc_source=True,
+        poc_source_max_mb=2,
+        poc_source_total_max_mb=1,
+    )
+    blob = _tar_bytes({"repo/big.bin": b"x" * (1200 * 1024)})
+    client = _client(tmp_path, blob)
+
+    with pytest.raises(ArchiveTooLargeError, match="total"):
+        client.fetch("owner", "repo")
+
+    root = tmp_path / "poc-source"
+    assert not client._dest_for("owner", "repo").exists()
+    assert not list(root.glob("*.partial"))
+
+
+@pytest.mark.parametrize(
+    "member_name",
+    [
+        "repo/.pocmap-staging",
+        "repo/.pocmap-fetch",
+        "repo/.pocmap-fetch.tmp-attacker",
+    ],
+)
+def test_nested_internal_marker_name_counts_toward_total_cap(
+    tmp_path: Path,
+    enabled: None,
+    monkeypatch: pytest.MonkeyPatch,
+    member_name: str,
+) -> None:
+    _patch_settings(
+        monkeypatch,
+        allow_fetch_poc_source=True,
+        poc_source_max_mb=2,
+        poc_source_total_max_mb=1,
+    )
+    blob = _tar_bytes({member_name: b"x" * (1200 * 1024)})
+    client = _client(tmp_path, blob)
+
+    with pytest.raises(ArchiveTooLargeError, match="total"):
+        client.fetch("owner", "repo")
+
+    assert not client._dest_for("owner", "repo").exists()
+
+
+def test_marker_persists_minimum_allocation_for_empty_entries(
+    tmp_path: Path, enabled: None
+) -> None:
+    blob = _tar_bytes({"repo/empty": b""})
+    client = _client(tmp_path, blob)
+
+    source = client.fetch("owner", "repo")
+
+    marker = json.loads((source.path / ".pocmap-fetch").read_text(encoding="utf-8"))
+    assert marker["bytes_allocated"] >= 2 * codeload_mod._MIN_ENTRY_COST
+    assert client.fetch("owner", "repo").bytes_extracted == marker["bytes_allocated"]
+
+
+def test_repository_lock_covers_analysis_lifetime(
+    tmp_path: Path, enabled: None
+) -> None:
+    client = _client(tmp_path, _tar_bytes({"repo/exploit.py": b"x"}))
+    entered = threading.Event()
+    release = threading.Event()
+
+    def analyze_while_locked() -> None:
+        with client.repository_lock("owner", "repo"):
+            entered.set()
+            release.wait(timeout=2)
+
+    holder = threading.Thread(target=analyze_while_locked)
+    holder.start()
+    assert entered.wait(timeout=2)
+
+    fetch_done = threading.Event()
+
+    def fetch() -> None:
+        client.fetch("owner", "repo")
+        fetch_done.set()
+
+    waiter = threading.Thread(target=fetch)
+    waiter.start()
+    assert not fetch_done.wait(timeout=0.1)
+    release.set()
+    holder.join(timeout=2)
+    waiter.join(timeout=2)
+    assert fetch_done.is_set()
+
+
+def test_global_lock_blocks_eviction_during_other_repo_analysis(
+    tmp_path: Path, enabled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An analysis lock prevents another fetch from evicting its repository."""
+    _patch_settings(
+        monkeypatch,
+        allow_fetch_poc_source=True,
+        poc_source_max_mb=2,
+        poc_source_total_max_mb=1,
+    )
+    blobs = {
+        "a": _tar_bytes({"repo/a.bin": b"a" * (700 * 1024)}),
+        "b": _tar_bytes({"repo/b.bin": b"b" * (700 * 1024)}),
+    }
+    http = MagicMock()
+
+    def fake_get(url: str, **_: Any) -> Any:
+        repo = "a" if "/a/" in url else "b"
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.iter_content.return_value = [blobs[repo]]
+        return resp
+
+    http.get.side_effect = fake_get
+    client = CodeloadClient(http_client=http, dest_root=tmp_path / "poc-source")
+    source_b = client.fetch("owner", "b")
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def analyze_b() -> None:
+        with client.repository_lock("owner", "b"):
+            entered.set()
+            release.wait(timeout=2)
+
+    holder = threading.Thread(target=analyze_b)
+    holder.start()
+    assert entered.wait(timeout=2)
+
+    fetch_done = threading.Event()
+
+    def fetch_a() -> None:
+        client.fetch("owner", "a")
+        fetch_done.set()
+
+    waiter = threading.Thread(target=fetch_a)
+    waiter.start()
+    assert not fetch_done.wait(timeout=0.1)
+    assert source_b.path.exists()
+
+    release.set()
+    holder.join(timeout=2)
+    waiter.join(timeout=2)
+    assert fetch_done.is_set()
+    assert not source_b.path.exists()
+
+
+def test_cache_hit_normalizes_marked_entries_after_cap_decrease(
+    tmp_path: Path, enabled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale marked cache entry cannot survive a newly lower total cap."""
+    client = _client(tmp_path, _tar_bytes({"repo/new.py": b"new"}))
+    cached = client._dest_for("owner", "repo")
+    cached.mkdir(parents=True)
+    (cached / "poc.py").write_bytes(b"cached")
+    (cached / ".pocmap-fetch").write_text(
+        json.dumps(
+            {
+                "owner": "owner",
+                "repo": "repo",
+                "bytes_allocated": 2 * 1024 * 1024,
+            }
+        ),
+        encoding="utf-8",
+    )
+    _patch_settings(
+        monkeypatch,
+        allow_fetch_poc_source=True,
+        poc_source_max_mb=2,
+        poc_source_total_max_mb=1,
+    )
+    source = client.fetch("owner", "repo")
+
+    assert source.cached is False
+    assert (source.path / "repo" / "new.py").exists()
+
+
+def test_staging_cleanup_removes_owned_tree_and_preserves_foreign_partial(
+    tmp_path: Path, enabled: None
+) -> None:
+    root = tmp_path / "poc-source"
+    own = root / f"{codeload_mod._STAGING_PREFIX}crashed.partial"
+    foreign = root / "foreign.partial"
+    own.mkdir(parents=True)
+    foreign.mkdir(parents=True)
+    (own / "partial").write_text("x")
+    (foreign / "partial").write_text("x")
+    client = _client(tmp_path, _tar_bytes({"repo/new.py": b"new"}))
+
+    client.fetch("owner", "repo")
+
+    assert not own.exists()
+    assert foreign.exists()
+
+
+def test_staging_cleanup_removes_owned_partial_from_other_repository(
+    tmp_path: Path, enabled: None
+) -> None:
+    root = tmp_path / "poc-source"
+    stale = root / f"{codeload_mod._STAGING_PREFIX}other.crashed.partial"
+    stale.mkdir(parents=True)
+    (stale / ".pocmap-staging").write_text("1", encoding="utf-8")
+    client = _client(tmp_path, _tar_bytes({"repo/new.py": b"new"}))
+
+    source = client.fetch("owner", "repo")
+
+    assert not stale.exists()
+    assert not (source.path / ".pocmap-staging").exists()
+
+
+def test_staging_cleanup_preserves_completed_repo_named_partial(
+    tmp_path: Path, enabled: None
+) -> None:
+    client = _client(tmp_path, _tar_bytes({"repo/poc.py": b"x"}))
+    completed = client.fetch("owner", "repo.partial")
+    (completed.path / ".pocmap-staging").write_text("1", encoding="ascii")
+
+    assert codeload_mod._marked_allocation(completed.path) >= (
+        completed.bytes_extracted + codeload_mod._MIN_ENTRY_COST
+    )
+
+    client.fetch("owner", "repo")
+
+    assert completed.path.is_dir()
+    assert (completed.path / ".pocmap-fetch").is_file()
+    recovered = client.fetch("owner", "repo.partial")
+    assert recovered.cached is True
+    assert not (completed.path / ".pocmap-staging").exists()
+
+
+def test_staging_cleanup_failure_stops_fetch(
+    tmp_path: Path, enabled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An undeletable partial tree must not be silently ignored."""
+    root = tmp_path / "poc-source"
+    stale = root / f"{codeload_mod._STAGING_PREFIX}crashed.partial"
+    stale.mkdir(parents=True)
+    original_rmtree = codeload_mod.shutil.rmtree
+
+    def fail_for_stale(path: Path, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == stale:
+            if kwargs.get("ignore_errors"):
+                return
+            raise OSError("access denied")
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(codeload_mod.shutil, "rmtree", fail_for_stale)
+    client = _client(tmp_path, _tar_bytes({"repo/new.py": b"new"}))
+
+    with pytest.raises(HTTPError, match="stale PoC source staging tree"):
+        client.fetch("owner", "repo")
+
+    assert stale.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific file locking")
+def test_windows_source_lock_retries_past_transient_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modes: list[int] = []
+    attempts = 0
+
+    def fake_locking(_fd: int, mode: int, _count: int) -> None:
+        nonlocal attempts
+        modes.append(mode)
+        if mode == codeload_mod.msvcrt.LK_LOCK:
+            raise AssertionError("LK_LOCK gives up after its fixed retry window")
+        if mode == codeload_mod.msvcrt.LK_NBLCK:
+            attempts += 1
+            if attempts == 1:
+                raise OSError(errno.EACCES, "busy")
+
+    monkeypatch.setattr(codeload_mod.msvcrt, "locking", fake_locking)
+
+    with codeload_mod._os_lock(tmp_path / ".pocmap.lock"):
+        pass
+
+    assert modes == [
+        codeload_mod.msvcrt.LK_NBLCK,
+        codeload_mod.msvcrt.LK_NBLCK,
+        codeload_mod.msvcrt.LK_UNLCK,
+    ]
+
+
+def test_source_lock_is_shared_across_processes(tmp_path: Path, enabled: None) -> None:
+    """The source-root lock blocks a second process, not only local threads."""
+    context = mp.get_context("spawn")
+    ready_parent, ready_child = context.Pipe(False)
+    release_child, release_parent = context.Pipe(False)
+    process = context.Process(
+        target=_hold_source_lock_in_child,
+        args=(str(tmp_path / "poc-source"), ready_child, release_child),
+    )
+    process.start()
+    ready_child.close()
+    release_child.close()
+    waiter: threading.Thread | None = None
+    try:
+        assert ready_parent.poll(5), "child did not acquire the source lock"
+        assert ready_parent.recv()
+
+        acquired = threading.Event()
+        client = CodeloadClient(
+            http_client=MagicMock(), dest_root=tmp_path / "poc-source"
+        )
+
+        def acquire() -> None:
+            with client.source_lock():
+                acquired.set()
+
+        waiter = threading.Thread(target=acquire)
+        waiter.start()
+        assert not acquired.wait(timeout=0.15)
+        release_parent.send(True)
+        waiter.join(timeout=5)
+        process.join(timeout=5)
+        assert acquired.is_set()
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            with suppress(BrokenPipeError, EOFError, OSError):
+                release_parent.send(True)
+            process.join(timeout=1)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=2)
+        if waiter is not None and waiter.is_alive():
+            waiter.join(timeout=2)
+        ready_parent.close()
+        release_parent.close()

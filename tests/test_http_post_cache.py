@@ -172,6 +172,7 @@ def test_post_is_sent_without_following_redirects(
     monkeypatch.setattr(client._session, "post", post)
     client.post_json_cached("https://api.example/query", {"x": 1})
     assert post.last_kwargs["allow_redirects"] is False
+    assert post.last_kwargs["stream"] is True
 
 
 def test_ssrf_guard_blocks_an_internal_post(

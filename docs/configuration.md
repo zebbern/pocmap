@@ -16,6 +16,9 @@ POCMAP_LOG_LEVEL=INFO
 POCMAP_CACHE_ENABLED=true
 POCMAP_CACHE_TTL=3600
 POCMAP_CACHE_MAX_MB=200
+# POCMAP_MCP_AUTH_TOKEN=replace-with-a-long-random-token
+POCMAP_MCP_RATE_LIMIT=60
+POCMAP_MCP_RATE_WINDOW_SECONDS=60
 EOF
 ```
 
@@ -37,6 +40,9 @@ EOF
 | `POCMAP_POC_SOURCE_DIR` | `<cache>/poc-source` | Where fetched PoC source is extracted |
 | `POCMAP_POC_SOURCE_MAX_MB` | 100 | Per-repo cap, applied to download **and** extracted size |
 | `POCMAP_POC_SOURCE_TOTAL_MAX_MB` | 1000 | Total on-disk cap for fetched sources |
+| `POCMAP_MCP_AUTH_TOKEN` | None | Bearer token for HTTP/SSE MCP transports; required for non-loopback binds |
+| `POCMAP_MCP_RATE_LIMIT` | 60 | Requests allowed per MCP principal in one window |
+| `POCMAP_MCP_RATE_WINDOW_SECONDS` | 60 | MCP rate-limit window in seconds |
 
 Some settings also accept a `POCMAP_` prefix for API keys — trust `config.py` over
 skill docs that use older names.

@@ -52,6 +52,8 @@ def _default_cache_dir() -> Path:
 DEFAULT_HTTP_TIMEOUT: Final[int] = 30
 DEFAULT_MAX_RETRIES: Final[int] = 3
 DEFAULT_BACKOFF_FACTOR: Final[float] = 1.5
+DEFAULT_MCP_RATE_LIMIT: Final[int] = 60
+DEFAULT_MCP_RATE_WINDOW_SECONDS: Final[int] = 60
 
 # Persistent HTTP response cache (see utils/cache.py).
 DEFAULT_CACHE_TTL: Final[int] = 3600  # seconds an entry stays fresh
@@ -210,6 +212,10 @@ class Settings:
             fill the disk (``POCMAP_POC_SOURCE_MAX_MB``).
         poc_source_total_max_mb: Total on-disk cap in MB for all fetched
             sources (``POCMAP_POC_SOURCE_TOTAL_MAX_MB``).
+        mcp_auth_token: Bearer token required by configured MCP network
+            transports (``POCMAP_MCP_AUTH_TOKEN``).
+        mcp_rate_limit: Requests allowed per MCP principal and window.
+        mcp_rate_window_seconds: MCP rate-limit window length in seconds.
         log_level: Logging level (DEBUG, INFO, WARNING, ERROR).
     """
 
@@ -230,6 +236,9 @@ class Settings:
     )
     poc_source_max_mb: int = DEFAULT_POC_SOURCE_MAX_MB
     poc_source_total_max_mb: int = DEFAULT_POC_SOURCE_TOTAL_MAX_MB
+    mcp_auth_token: str | None = None
+    mcp_rate_limit: int = DEFAULT_MCP_RATE_LIMIT
+    mcp_rate_window_seconds: int = DEFAULT_MCP_RATE_WINDOW_SECONDS
     log_level: str = "INFO"
     http_trust_env: bool = True
 
@@ -381,6 +390,13 @@ def _build_settings() -> Settings:
         ),
         poc_source_total_max_mb=_safe_int(
             f"{prefix}POC_SOURCE_TOTAL_MAX_MB", DEFAULT_POC_SOURCE_TOTAL_MAX_MB
+        ),
+        mcp_auth_token=_value(f"{prefix}MCP_AUTH_TOKEN"),
+        mcp_rate_limit=_safe_int(
+            f"{prefix}MCP_RATE_LIMIT", DEFAULT_MCP_RATE_LIMIT
+        ),
+        mcp_rate_window_seconds=_safe_int(
+            f"{prefix}MCP_RATE_WINDOW_SECONDS", DEFAULT_MCP_RATE_WINDOW_SECONDS
         ),
         offline=_safe_bool(f"{prefix}OFFLINE", False),
         log_level=_safe_str(f"{prefix}LOG_LEVEL", "INFO"),
