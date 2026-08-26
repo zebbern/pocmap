@@ -1,3 +1,5 @@
+
+
 # PocMap
 
 [![Version](https://img.shields.io/badge/version-2.9.1-blue.svg)](https://github.com/zebbern/pocmap)
@@ -167,7 +169,7 @@ from pocmap.services.cve_service import CVEService
 
 with CVEService() as svc:
     info = svc.get_cve_info("CVE-2021-44228")
-print(info.cvss.base_score, info.kev_status, info.epss)
+    print(info.cvss.base_score, info.kev_status, info.epss)
 ```
 
 Full service examples: [Python API](https://zebbern.github.io/pocmap/python-api/).
